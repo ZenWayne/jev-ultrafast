@@ -1,10 +1,16 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
 .DS_Store
 artifacts/
+data/
+profiles/
+.worktree/
+test-results/
 *.egg-info/
-
 dist/
+.baton/bin/
