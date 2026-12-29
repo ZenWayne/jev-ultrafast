@@ -169,6 +169,7 @@ source = { editable = "." }
 dependencies = [
     { name = "browser-harness" },
     { name = "httpx", extra = ["http2"] },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -182,6 +183,7 @@ dev = [
 requires-dist = [
     { name = "browser-harness", specifier = "==0.1.13.1" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.28,<1" },
+    { name = "websockets", specifier = ">=14,<16" },
 ]
 
 [package.metadata.requires-dev]
