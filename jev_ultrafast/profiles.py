@@ -59,14 +59,15 @@ def profile_state_path(profile_id: str, *, profiles_dir: str | Path | None = Non
     """Resolve profiles/<profile_id>/storage_state.json safely inside profiles_dir."""
     valid_id = validate_profile_id(profile_id)
     base = default_profiles_dir(profiles_dir)
-    profile_dir = (base / valid_id).resolve()
+    raw_dir = base / valid_id
+    if raw_dir.is_symlink():
+        raise ValueError(f"Profile directory must not be a symlink: {profile_id!r}")
+    profile_dir = raw_dir.resolve()
     if profile_dir.parent != base:
         raise ValueError(f"Profile path escapes base directory: {profile_id!r}")
     state_path = profile_dir / "storage_state.json"
-    if state_path.exists() and state_path.is_symlink():
-        resolved = state_path.resolve()
-        if not resolved.is_relative_to(profile_dir):
-            raise ValueError(f"Profile state symlink escapes profile directory: {profile_id!r}")
+    if state_path.is_symlink():
+        raise ValueError(f"Profile state file must not be a symlink: {profile_id!r}")
     return state_path
 
 

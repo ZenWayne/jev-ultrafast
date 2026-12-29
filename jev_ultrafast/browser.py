@@ -83,6 +83,7 @@ class Browser:
         self._client: CDPClient | None = None
         self._raw_call: Callable[..., dict[str, Any]] | None = None
         self._closed = False
+        self._storage_init_script_id: str | None = None
         self.after_input: dict[str, Any] | None = None
         self.fixtures_dir = fixtures_dir
         self.profiles_dir = profiles_dir
@@ -135,8 +136,11 @@ class Browser:
             self.call("Page.navigate", url=url)
             deadline = time.monotonic() + navigate_timeout
             while time.monotonic() < deadline:
-                if self.evaluate("document.readyState") == "complete":
-                    break
+                try:
+                    if self.evaluate("document.readyState") == "complete":
+                        break
+                except StalePage:
+                    pass
                 time.sleep(0.02)
         except Exception:
             self.close()
@@ -286,9 +290,18 @@ class Browser:
         if cookies:
             self.call("Network.setCookies", cookies=cookies)
 
+        prev_script_id = getattr(self, "_storage_init_script_id", None)
+        if prev_script_id:
+            try:
+                self.call("Page.removeScriptToEvaluateOnNewDocument", identifier=prev_script_id)
+            except RuntimeError:
+                pass
+            self._storage_init_script_id = None
+
         script = build_local_storage_init_script(normalized["origins"])
         if script:
-            self.call("Page.addScriptToEvaluateOnNewDocument", source=script)
+            resp = self.call("Page.addScriptToEvaluateOnNewDocument", source=script)
+            self._storage_init_script_id = resp.get("identifier") if isinstance(resp, dict) else None
             try:
                 self.evaluate(script)
             except (StalePage, RuntimeError):

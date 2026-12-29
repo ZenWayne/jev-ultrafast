@@ -255,7 +255,7 @@ class TelemetryCollector:
             "http_status": None,
             "created_at": params.get("timestamp", time.time()),
             "closed_at": None,
-            "errors": [],
+            "errors": deque(maxlen=self.max_events),
         }
 
     def _on_ws_handshake(self, params: dict[str, Any]) -> None:
@@ -266,7 +266,21 @@ class TelemetryCollector:
         http_status = response.get("status")
         ws = self._websockets[request_id]
         ws["http_status"] = http_status
-        ws["status"] = "open" if http_status == 101 else "handshake_failed"
+        if http_status == 101:
+            ws["status"] = "open"
+        else:
+            ws["status"] = "handshake_failed"
+            msg = f"WebSocket handshake failed with HTTP {http_status}"
+            ws["errors"].append(msg)
+            self._websocket_errors.append(
+                {
+                    "request_id": request_id,
+                    "error_message": msg,
+                    "http_status": http_status,
+                    "timestamp": params.get("timestamp", time.time()),
+                    "url": ws["url"],
+                }
+            )
 
     def _on_ws_error(self, params: dict[str, Any]) -> None:
         request_id = params.get("requestId", "")

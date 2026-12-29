@@ -114,7 +114,13 @@ class Agent:
                     self.pending_text = (context, text, helper)
                     state["text_calls"].append({**helper, "field": action["label"], "value": text})
             # Browser.act checks freshness immediately before input, including after text generation.
-            state["browser"].act(action, page, text=text)
+            if action["kind"] == "upload":
+                files = body.get("files") if body.get("files") is not None else action.get("files")
+                if files is None:
+                    raise ValueError("UPLOAD_FILE requires whitelisted fixture 'files' in the act request.")
+                state["browser"].act(action, page, text=text, files=files)
+            else:
+                state["browser"].act(action, page, text=text)
             self.pending_text = None
             state["elapsed_ms"] = round((time.perf_counter() - state["started_at"]) * 1000)
             # Record execution before observing. A stale post-action observation must not erase the action.

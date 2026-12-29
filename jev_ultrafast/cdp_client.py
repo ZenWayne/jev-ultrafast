@@ -204,9 +204,12 @@ class CDPClient:
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
+            pending_items = list(self._pending.values())
+            self._pending.clear()
+        for done, box in pending_items:
+            box["_closed"] = True
+            done.set()
         try:
             self._ws.close()
         except Exception:
