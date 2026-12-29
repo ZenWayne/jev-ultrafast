@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -225,11 +226,19 @@ class Browser:
         text: str | None = None,
         *,
         files: str | Path | Sequence[str | Path] | None = None,
+        wait_sec: float | None = None,
     ) -> dict[str, Any]:
         if not self.fresh(page, action):
             raise StalePage("Page changed since this decision. Observe again.")
         if action["kind"] == "wait":
-            time.sleep(0.1)
+            if wait_sec is None:
+                delay = 0.1
+            elif type(wait_sec) not in (int, float) or not math.isfinite(wait_sec) or wait_sec < 0:
+                raise ValueError("wait_sec must be >= 0 and finite")
+            else:
+                delay = float(wait_sec)
+            if delay > 0:
+                time.sleep(delay)
         request: dict[str, Any] = {
             "operation": "act",
             "session": getattr(self, "session", None),
