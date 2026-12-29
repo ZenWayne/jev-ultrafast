@@ -48,6 +48,14 @@ from .runner import InvalidRunStateError, RunManager, RunNotFoundError
 from .store import TERMINAL_STATUSES, RunStore
 
 MAX_JSON_BODY_BYTES = 262_144  # 256 KiB
+STATIC_DIR = Path(__file__).parent / "static"
+STATIC_FILES: dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/fixture.html": ("fixture.html", "text/html; charset=utf-8"),
+}
 
 
 def load_environment(env_path: Path | None = None) -> None:
@@ -235,6 +243,20 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/healthz":
             self._send_json(200, {"status": "ok"})
+            return
+
+        if path in STATIC_FILES:
+            filename, content_type = STATIC_FILES[path]
+            target = (STATIC_DIR / filename).resolve()
+            if target.parent != STATIC_DIR.resolve() or not target.is_file():
+                self._send_json(404, {"error": "Static asset not found"})
+                return
+            self._send_bytes(
+                200,
+                target.read_bytes(),
+                content_type=content_type,
+                cache_control="no-cache",
+            )
             return
 
         if path == "/api/auth/me":

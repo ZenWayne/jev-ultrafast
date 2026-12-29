@@ -90,9 +90,9 @@ class Handler(BaseHTTPRequestHandler):
             if video.exists():
                 return self.send(200, video.read_bytes(), "video/mp4")
         files = {
-            "/": ("index.html", "text/html"),
-            "/app.js": ("app.js", "text/javascript"),
-            "/style.css": ("style.css", "text/css"),
+            "/": ("demo/index.html", "text/html"),
+            "/app.js": ("demo/app.js", "text/javascript"),
+            "/style.css": ("demo/style.css", "text/css"),
             "/fixture.html": ("fixture.html", "text/html"),
         }
         if path not in files:

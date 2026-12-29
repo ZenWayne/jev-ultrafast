@@ -1,144 +1,376 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="demo-token" content="__TOKEN__" />
-    <title>Jev Ultrafast · Browser Use</title>
-    <link rel="stylesheet" href="https://rsms.me/inter/inter.css" />
+    <title>Jev Ultrafast · Intranet E2E Workbench</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <header>
-      <a href="/" aria-label="Homepage" class="brand"
-        >browser<span>use</span> <i>×</i> TypeSafe</a
-      >
-      <div class="local"><span class="dot"></span> Jev Ultrafast</div>
-    </header>
-    <main>
-      <section class="intro">
-        <div>
-          <p class="eyebrow">A BROWSER THAT CHOOSES</p>
-          <h1>Every page is a set of possibilities.</h1>
-          <p>
-            Jev picks the next action. A small language model handles the words.
-            <a href="/demo.mp4" target="_blank" rel="noopener">Watch the real Google Flights run ↗</a>
-          </p>
-        </div>
-        <div class="model-tag">jev-latest <span>+ text helper</span></div>
-      </section>
-      <form id="task-form">
-        <div class="task-label">
-          <label for="goal">Give it a task</label
-          ><select id="scenario" name="scenario" aria-label="Demo scenario">
-            <option value="flights">Google Flights · real web</option>
-            <option value="travel">Travel planner · fixture</option>
-            <option value="research">Reading room · fixture</option>
-          </select>
-        </div>
-        <div class="task-row">
-          <textarea id="goal" name="goal" rows="5">
-Find one-way flights from Zurich to London on September 20, 2026, for one adult in economy. Stop when matching flight options are visible. Do not select or book a flight.</textarea
-          ><button type="submit" id="start" class="primary">
-            Start demo <span>↗</span>
-          </button>
-        </div>
-      </form>
-      <div class="toolbar">
-        <div class="status">
-          <span class="dot" id="status-dot"></span
-          ><span id="status" role="status">Ready to explore</span>
-        </div>
-        <div class="controls"><label class="overlay-control"><input name="pace" id="pace" type="checkbox"> Slow motion</label>
-          <label class="overlay-control"
-            ><input name="overlays" id="overlays" type="checkbox" checked />
-            Targets</label
-          ><button type="button" id="choose" disabled>Choose next</button
-          ><button type="button" id="execute" disabled>Execute choice</button
-          ><button type="button" id="auto" disabled>Run automatically</button
-          ><button type="button" id="stop" hidden>Pause</button>
-        </div>
-      </div>
-      <div id="error" role="alert" hidden></div>
-      <section class="workspace">
-        <div class="browser-panel">
-          <div class="browser-bar">
-            <div class="traffic"><b></b><b></b><b></b></div>
-            <span id="url">Local demo browser</span
-            ><span class="live">LIVE</span>
+    <!-- Intranet Login Gate View -->
+    <section id="login-view" class="login-shell" hidden>
+      <div class="login-card">
+        <div class="login-brand">
+          <span class="brand-mark">⚡</span>
+          <div>
+            <p class="eyebrow">INTRANET E2E COMMAND CENTER</p>
+            <h1>Jev Ultrafast Workbench</h1>
           </div>
-          <div class="viewport" id="viewport">
-            <div class="empty" id="empty">
-              <p class="empty-symbol">[ ↗ ]</p>
-              <h2>Watch the decision happen.</h2>
-              <p>
-                Start a task to see a real browser, its available<br />actions,
-                and the model's choice.
-              </p>
-            </div>
-            <img
-              id="screenshot"
-              alt="Live screenshot of the controlled browser"
-              hidden
+        </div>
+        <p class="login-desc">
+          内网端到端浏览器测试指挥台。请使用服务端配置的管理员凭据登录。
+        </p>
+        <div id="login-error" class="alert-banner" role="alert" hidden></div>
+        <form id="login-form" class="login-form" autocomplete="on">
+          <label class="field">
+            <span>用户名 (Username)</span>
+            <input
+              id="login-username"
+              name="username"
+              type="text"
+              autocomplete="username"
+              required
+              placeholder="admin"
             />
-            <div id="targets"></div>
-          </div>
-          <div class="browser-footer">
-            <span id="page-title">Isolated demo tab</span
-            ><span>AX tree → typed actions → CDP</span>
-          </div>
+          </label>
+          <label class="field">
+            <span>密码 (Password)</span>
+            <input
+              id="login-password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+              placeholder="••••••••••••"
+            />
+          </label>
+          <label class="checkbox-row">
+            <input id="login-remember" type="checkbox" checked />
+            <span>记住用户名（会话由服务端 HttpOnly Cookie 安全托管）</span>
+          </label>
+          <button type="submit" id="login-submit" class="btn primary full-width">
+            登录指挥台
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Main Workbench View -->
+    <div id="app-view" hidden>
+      <header class="topbar">
+        <div class="topbar-left">
+          <a href="/" class="brand">
+            <span class="brand-mark">⚡</span>
+            <strong>Jev<span>Ultrafast</span></strong>
+            <span class="brand-sub">Intranet E2E Workbench</span>
+          </a>
         </div>
-        <aside>
-          <div class="aside-header">
-            <div>
-              <p class="eyebrow">NEXT ACTION</p>
-              <h2 id="choice-title">Waiting for a page</h2>
-            </div>
-            <span id="action-count">0 options</span>
-          </div>
-          <div id="plan" class="plan"></div>
-          <div class="metrics">
-            <div><span>Decision time</span><strong id="latency">—</strong></div>
-            <div>
-              <span>Target confidence</span><strong id="confidence">—</strong>
-            </div>
-            <div>
-              <span>Operation</span
-              ><strong id="completion">—</strong>
-            </div>
-          </div>
-          <div id="operation-choices" class="operation-choices"></div>
-          <p class="distribution-label">
-            Indexed elements
-            <span id="ranking-note">Choose next to rank</span>
-          </p>
-          <div id="choices" class="choices">
-            <p class="muted">Available actions will appear here.</p>
-          </div>
-          <p class="aside-note">
-            Operation and target are separate choices in one request.<br />Text is generated only for TYPE_TEXT.
-          </p>
-        </aside>
-      </section>
-      <section class="trace">
-        <div class="trace-heading">
-          <h2>Decision trail <span id="step-count">0 actions</span></h2>
-          <button type="button" id="download" disabled>Export trace ↓</button>
+        <div class="topbar-right">
+          <span id="sse-indicator" class="pill neutral">IDLE</span>
+          <span id="user-badge" class="user-badge">—</span>
+          <button type="button" id="btn-refresh" class="btn small">刷新</button>
+          <button type="button" id="btn-logout" class="btn small">退出登录</button>
         </div>
-        <div id="history">
-          <p class="muted">Each executed action leaves an observed result.</p>
-        </div>
-      </section>
-      <details>
-        <summary>What the model sees</summary>
-        <pre id="model-state">
-Start a demo to inspect its structured state.</pre>
-      </details>
-      <footer>
-        <span>Browser Use × TypeSafe · Experimental baseline</span
-        ><span id="helper">Text helper loading</span>
-      </footer>
-    </main>
+      </header>
+
+      <main class="container">
+        <div id="global-banner" class="alert-banner" role="alert" hidden></div>
+
+        <!-- Command Composer -->
+        <section class="card composer-card" aria-label="发令台">
+          <div class="card-header">
+            <div>
+              <p class="eyebrow">COMMAND COMPOSER · 发令台</p>
+              <h2>下发端到端测试指令</h2>
+            </div>
+            <div class="composer-quick-actions">
+              <button type="button" id="btn-run-suite" class="btn accent">
+                ▶ 一键运行 video_maker 冒烟套件
+              </button>
+            </div>
+          </div>
+
+          <form id="composer-form" class="composer-form">
+            <div class="composer-grid">
+              <label class="field">
+                <span>受测环境 (Environment)</span>
+                <select id="env-select">
+                  <option value="">直接输入目标 URL（不使用环境模板）</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>预置冒烟模板 (Playbook)</span>
+                <select id="playbook-select">
+                  <option value="">自由自然语言指令（自定义）</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>复用登录态 Profile</span>
+                <select id="profile-select">
+                  <option value="">全新匿名会话（不加载 Profile）</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>目标 URL 或路径 (Target URL / Path)</span>
+                <input
+                  id="target-url"
+                  type="text"
+                  placeholder="http://127.0.0.1:3000/studio 或 /studio"
+                />
+              </label>
+            </div>
+
+            <label class="field goal-field">
+              <div class="field-header">
+                <span>自然语言测试指令 (Goal / Playbook Template)</span>
+                <span id="playbook-hint" class="muted">直接描述目标，Jev 将基于观测索引自动执行</span>
+              </div>
+              <textarea
+                id="goal-input"
+                rows="3"
+                placeholder="例如：打开工作台首页，确认页面无 5xx 和控制台报错，进入项目列表并打开第一个项目。"
+              ></textarea>
+            </label>
+
+            <details class="advanced-panel">
+              <summary>高级选项（保存登录态 / 变量覆盖 / 决策引擎 / 步数与超时）</summary>
+              <div class="composer-grid advanced-grid">
+                <label class="field">
+                  <span>完成后保存登录态到 Profile ID</span>
+                  <input id="save-profile" type="text" placeholder="例如：video-maker-qa" />
+                </label>
+                <label class="field">
+                  <span>决策引擎 (Choice Backend)</span>
+                  <select id="choice-backend">
+                    <option value="">默认 (auto)</option>
+                    <option value="auto">auto</option>
+                    <option value="typesafe">typesafe</option>
+                    <option value="openai_compat">openai_compat</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>最大动作步数 (max_steps)</span>
+                  <input id="max-steps" type="number" min="1" max="200" placeholder="25" />
+                </label>
+                <label class="field">
+                  <span>超时秒数 (timeout_sec)</span>
+                  <input id="timeout-sec" type="number" min="5" max="1800" placeholder="180" />
+                </label>
+              </div>
+              <label class="field">
+                <span>模板变量覆盖 JSON（可选，如 {"PROJECT_PREFIX": "qa-smoke"}）</span>
+                <input id="variables-json" type="text" placeholder="{}" />
+              </label>
+            </details>
+
+            <div class="composer-actions">
+              <button type="button" id="btn-run-auto" class="btn primary">
+                ⚡ 全自动运行 (Run Auto)
+              </button>
+              <button type="button" id="btn-run-step" class="btn">
+                ⏯ 单步确认调试 (Step-by-Step)
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Active Run Controls Toolbar -->
+        <section class="run-toolbar" aria-label="运行控制栏">
+          <div class="run-status-wrap">
+            <span id="run-status-dot" class="status-dot idle"></span>
+            <div>
+              <div class="run-title-row">
+                <strong id="run-title">尚未选择或启动测试任务</strong>
+                <span id="run-status-badge" class="pill neutral">IDLE</span>
+                <span id="view-mode-badge" class="pill neutral" hidden>REPLAY</span>
+              </div>
+              <p id="run-meta" class="muted">启动新任务，或在下方「历史运行与套件」中选择任意记录回放。</p>
+            </div>
+          </div>
+
+          <div class="run-controls">
+            <label class="toggle-chip">
+              <input id="toggle-overlays" type="checkbox" checked />
+              <span>编号叠加 [1]</span>
+            </label>
+            <button type="button" id="btn-pause" class="btn small" disabled>暂停</button>
+            <button type="button" id="btn-resume" class="btn small" disabled>继续</button>
+            <button type="button" id="btn-step-exec" class="btn small primary" disabled>执行下一步</button>
+            <button type="button" id="btn-step-skip" class="btn small" disabled>跳过重观测</button>
+            <button type="button" id="btn-cancel" class="btn small danger" disabled>中止</button>
+          </div>
+        </section>
+
+        <!-- Live Viewport + Jev Decision Inspector -->
+        <section class="workspace">
+          <div class="viewport-column">
+            <div class="browser-chrome">
+              <div class="traffic-lights"><b></b><b></b><b></b></div>
+              <span id="viewport-url" class="chrome-url">等待浏览器页面帧…</span>
+              <span id="viewport-live-tag" class="chrome-tag">STANDBY</span>
+            </div>
+
+            <div class="viewport-stage" id="viewport-stage">
+              <div id="viewport-empty" class="viewport-empty">
+                <div class="empty-glyph">[ ⚡ ]</div>
+                <h3>实时浏览器画面与控件编号</h3>
+                <p>启动测试任务后，画面帧、观测控件编号与 Jev 决策概率将在此实时呈现。</p>
+              </div>
+              <img id="viewport-img" alt="Browser viewport frame" hidden />
+              <div id="targets-overlay" class="targets-overlay"></div>
+            </div>
+
+            <div class="browser-footer">
+              <span id="viewport-page-title">—</span>
+              <span id="viewport-action-note">DOM Snapshot → Indexed Choices → CDP</span>
+            </div>
+
+            <!-- Step Playback Timeline -->
+            <div class="playback-bar" id="playback-bar">
+              <div class="playback-row">
+                <div class="playback-nav">
+                  <button type="button" id="btn-prev-step" class="btn small" disabled>← 上一步</button>
+                  <button type="button" id="btn-next-step" class="btn small" disabled>下一步 →</button>
+                  <button type="button" id="btn-back-live" class="btn small accent" hidden>回到实时</button>
+                </div>
+                <div class="playback-slider-wrap">
+                  <input id="step-slider" type="range" min="0" max="0" value="0" disabled aria-label="步骤回放滑块" />
+                  <span id="step-counter" class="mono">0 / 0</span>
+                </div>
+              </div>
+              <div id="step-chips" class="step-chips"></div>
+            </div>
+          </div>
+
+          <aside class="inspector-column" aria-label="Jev 决策透视面板">
+            <div class="inspector-header">
+              <div>
+                <p class="eyebrow">JEV DECISION INSPECTOR</p>
+                <h3 id="decision-headline">等待决策数据</h3>
+              </div>
+              <span id="elements-count" class="mono muted">0 控件</span>
+            </div>
+
+            <div class="metrics-grid">
+              <div class="metric-box">
+                <span>操作 (Operation)</span>
+                <strong id="metric-op">—</strong>
+              </div>
+              <div class="metric-box">
+                <span>目标置信度</span>
+                <strong id="metric-conf">—</strong>
+              </div>
+              <div class="metric-box">
+                <span>模型延迟</span>
+                <strong id="metric-latency">—</strong>
+              </div>
+              <div class="metric-box">
+                <span>累计耗时</span>
+                <strong id="metric-elapsed">—</strong>
+              </div>
+            </div>
+
+            <div class="inspector-section">
+              <div class="section-label">
+                <span>操作概率分布 (Operation Probabilities)</span>
+                <span id="metric-backend" class="mono muted">—</span>
+              </div>
+              <div id="op-probs" class="op-probs">
+                <span class="muted">暂无操作概率</span>
+              </div>
+            </div>
+
+            <div class="inspector-section elements-section">
+              <div class="section-label">
+                <span>观测交互控件 (Indexed Elements)</span>
+                <span id="ranking-label" class="muted">悬停可高亮画面框</span>
+              </div>
+              <div id="elements-list" class="elements-list">
+                <p class="muted">开始运行后将展示当前页可交互控件及概率排序。</p>
+              </div>
+            </div>
+          </aside>
+        </section>
+
+        <!-- Quality Diagnostics & Assertions Tabs -->
+        <section class="card diagnostics-card" aria-label="端到端质量诊断与断言面板">
+          <div class="tabs-bar" role="tablist">
+            <button type="button" class="tab-btn active" data-tab="verifiers" role="tab" aria-selected="true">
+              独立终态断言 <span id="badge-verifiers" class="tab-badge">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="network" role="tab" aria-selected="false">
+              网络异常 <span id="badge-network" class="tab-badge">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="console" role="tab" aria-selected="false">
+              前端异常 <span id="badge-console" class="tab-badge">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="history" role="tab" aria-selected="false">
+              历史运行与套件 <span id="badge-history" class="tab-badge">0</span>
+            </button>
+          </div>
+
+          <div class="tab-panels">
+            <!-- Tab 1: Verifiers -->
+            <div id="tab-verifiers" class="tab-panel active" role="tabpanel">
+              <div id="verifiers-content">
+                <p class="muted">任务结束后将在此展示独立只读终态断言（DONE 不等于测试通过）。</p>
+              </div>
+            </div>
+
+            <!-- Tab 2: Network Errors -->
+            <div id="tab-network" class="tab-panel" role="tabpanel" hidden>
+              <div id="network-content">
+                <p class="muted">暂无 HTTP 4xx/5xx、网络加载失败或 WebSocket 异常。</p>
+              </div>
+            </div>
+
+            <!-- Tab 3: Console & JS Exceptions -->
+            <div id="tab-console" class="tab-panel" role="tabpanel" hidden>
+              <div id="console-content">
+                <p class="muted">暂无浏览器 Console Error 或未捕获 JS 异常。</p>
+              </div>
+            </div>
+
+            <!-- Tab 4: History Runs & Suites -->
+            <div id="tab-history" class="tab-panel" role="tabpanel" hidden>
+              <div class="history-split">
+                <div class="history-pane">
+                  <div class="pane-header">
+                    <h3>历史单次运行 (Runs)</h3>
+                    <select id="history-status-filter" aria-label="按状态筛选历史运行">
+                      <option value="">全部状态</option>
+                      <option value="running">running</option>
+                      <option value="paused">paused</option>
+                      <option value="passed">passed</option>
+                      <option value="failed">failed</option>
+                      <option value="blocked">blocked</option>
+                      <option value="cancelled">cancelled</option>
+                    </select>
+                  </div>
+                  <div id="runs-list" class="records-list">
+                    <p class="muted">暂无运行记录。</p>
+                  </div>
+                </div>
+
+                <div class="history-pane">
+                  <div class="pane-header">
+                    <h3>冒烟套件报告 (Suite Runs)</h3>
+                    <button type="button" id="btn-refresh-history" class="btn small">刷新列表</button>
+                  </div>
+                  <div id="suites-list" class="records-list">
+                    <p class="muted">暂无套件执行记录。</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
     <script type="module" src="/app.js"></script>
   </body>
 </html>
