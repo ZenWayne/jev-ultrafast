@@ -24,6 +24,25 @@ from .auth import (
     TargetAllowlist,
     TargetNotAllowedError,
 )
+from .environments import (
+    BuiltinResourceError,
+    DuplicateResourceError,
+    EnvironmentNotFoundError,
+    EnvironmentStore,
+    SecretDecryptionError,
+    TemplateRenderError,
+    render_goal_for_execution,
+    resolve_target_url,
+    validate_variables_dict,
+)
+from .playbooks import (
+    InvalidSuiteStateError,
+    PlaybookNotFoundError,
+    PlaybookStore,
+    SuiteRunner,
+    SuiteRunNotFoundError,
+    prepare_playbook_execution,
+)
 from .profiles import default_profiles_dir, delete_profile, list_profiles
 from .runner import InvalidRunStateError, RunManager, RunNotFoundError
 from .store import TERMINAL_STATUSES, RunStore
@@ -65,6 +84,9 @@ class IntranetHTTPServer(ThreadingHTTPServer):
         allowlist: TargetAllowlist,
         store: RunStore,
         runner: RunManager,
+        env_store: EnvironmentStore,
+        playbook_store: PlaybookStore,
+        suite_runner: SuiteRunner,
         profiles_dir: Path,
         resolve_dns: bool = True,
         dns_resolver: Callable[[str], Sequence[str]] | None = None,
@@ -73,12 +95,16 @@ class IntranetHTTPServer(ThreadingHTTPServer):
         self.allowlist = allowlist
         self.store = store
         self.runner = runner
+        self.env_store = env_store
+        self.playbook_store = playbook_store
+        self.suite_runner = suite_runner
         self.profiles_dir = profiles_dir
         self.resolve_dns = resolve_dns
         self.dns_resolver = dns_resolver
         super().__init__(server_address, IntranetRequestHandler)
 
     def close_all(self) -> None:
+        self.suite_runner.shutdown()
         self.runner.shutdown()
         self.store.close()
         self.server_close()
@@ -233,6 +259,77 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"profiles": profiles})
             return
 
+        if path == "/api/environments":
+            if self._require_auth() is None:
+                return
+            self._send_json(200, {"environments": self.server.env_store.list_environments()})
+            return
+
+        if path.startswith("/api/environments/"):
+            rest = path.removeprefix("/api/environments/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth() is None:
+                    return
+                env = self.server.env_store.get_environment(parts[0])
+                if env is None:
+                    self._send_json(404, {"error": "Environment not found"})
+                    return
+                self._send_json(200, {"environment": env})
+                return
+
+        if path == "/api/playbooks":
+            if self._require_auth() is None:
+                return
+            qs = parse_qs(parsed.query)
+            category = qs.get("category", [None])[0]
+            self._send_json(200, {"playbooks": self.server.playbook_store.list_playbooks(category=category)})
+            return
+
+        if path.startswith("/api/playbooks/"):
+            rest = path.removeprefix("/api/playbooks/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth() is None:
+                    return
+                pb = self.server.playbook_store.get_playbook(parts[0])
+                if pb is None:
+                    self._send_json(404, {"error": "Playbook not found"})
+                    return
+                self._send_json(200, {"playbook": pb})
+                return
+
+        if path == "/api/suites":
+            if self._require_auth() is None:
+                return
+            qs = parse_qs(parsed.query)
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+                offset = int(qs.get("offset", ["0"])[0])
+                status = qs.get("status", [None])[0]
+                suites, total = self.server.suite_runner.list_suite_runs(
+                    limit=limit, offset=offset, status=status
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, {"suite_runs": suites, "total": total})
+            return
+
+        if path.startswith("/api/suites/"):
+            rest = path.removeprefix("/api/suites/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth() is None:
+                    return
+                try:
+                    suite = self.server.suite_runner.get_suite_run(parts[0])
+                except SuiteRunNotFoundError:
+                    self._send_json(404, {"error": "Suite run not found"})
+                    return
+                self._send_json(200, {"suite_run": suite})
+                return
+
         if path == "/api/runs":
             if self._require_auth() is None:
                 return
@@ -299,6 +396,42 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
             self._handle_create_run()
             return
 
+        if path == "/api/environments":
+            if self._require_auth_and_csrf() is None:
+                return
+            self._handle_create_environment()
+            return
+
+        if path == "/api/playbooks":
+            if self._require_auth_and_csrf() is None:
+                return
+            self._handle_create_playbook()
+            return
+
+        if path.startswith("/api/playbooks/"):
+            rest = path.removeprefix("/api/playbooks/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 2 and parts[1] == "clone":
+                if self._require_auth_and_csrf() is None:
+                    return
+                self._handle_clone_playbook(parts[0])
+                return
+
+        if path == "/api/suites/run":
+            if self._require_auth_and_csrf() is None:
+                return
+            self._handle_run_suite()
+            return
+
+        if path.startswith("/api/suites/"):
+            rest = path.removeprefix("/api/suites/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 2 and parts[1] == "cancel":
+                if self._require_auth_and_csrf() is None:
+                    return
+                self._handle_cancel_suite(parts[0])
+                return
+
         if path.startswith("/api/runs/"):
             rest = path.removeprefix("/api/runs/")
             parts = [unquote(p) for p in rest.split("/") if p != ""]
@@ -306,6 +439,29 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
                 if self._require_auth_and_csrf() is None:
                     return
                 self._handle_run_control(parts[0], parts[1])
+                return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_PUT(self) -> None:
+        path = urlparse(self.path).path
+
+        if path.startswith("/api/environments/"):
+            rest = path.removeprefix("/api/environments/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth_and_csrf() is None:
+                    return
+                self._handle_update_environment(parts[0])
+                return
+
+        if path.startswith("/api/playbooks/"):
+            rest = path.removeprefix("/api/playbooks/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth_and_csrf() is None:
+                    return
+                self._handle_update_playbook(parts[0])
                 return
 
         self._send_json(404, {"error": "Not found"})
@@ -326,6 +482,46 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, {"deleted": True, "profile_id": profile_id})
             return
+
+        if path.startswith("/api/environments/"):
+            rest = path.removeprefix("/api/environments/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth_and_csrf() is None:
+                    return
+                try:
+                    deleted = self.server.env_store.delete_environment(parts[0])
+                except BuiltinResourceError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if not deleted:
+                    self._send_json(404, {"error": "Environment not found"})
+                    return
+                self._send_json(200, {"deleted": True, "id": parts[0]})
+                return
+
+        if path.startswith("/api/playbooks/"):
+            rest = path.removeprefix("/api/playbooks/")
+            parts = [unquote(p) for p in rest.split("/") if p != ""]
+            if len(parts) == 1:
+                if self._require_auth_and_csrf() is None:
+                    return
+                try:
+                    deleted = self.server.playbook_store.delete_playbook(parts[0])
+                except BuiltinResourceError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if not deleted:
+                    self._send_json(404, {"error": "Playbook not found"})
+                    return
+                self._send_json(200, {"deleted": True, "id": parts[0]})
+                return
 
         self._send_json(404, {"error": "Not found"})
 
@@ -383,6 +579,119 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
 
+        env_id = body.get("environment_id")
+        playbook_id = body.get("playbook_id")
+        raw_variables = body.get("variables")
+
+        if playbook_id or env_id:
+            try:
+                override_vars = validate_variables_dict(raw_variables)
+                environment = None
+                runtime_secrets: dict[str, str] = {}
+                if env_id:
+                    environment = self.server.env_store.get_environment(str(env_id))
+                    if environment is None:
+                        self._send_json(404, {"error": f"Environment {env_id!r} not found"})
+                        return
+                    runtime_secrets = self.server.env_store.resolve_runtime_secrets(environment["id"])
+
+                if playbook_id:
+                    pb = self.server.playbook_store.get_playbook(str(playbook_id))
+                    if pb is None:
+                        self._send_json(404, {"error": f"Playbook {playbook_id!r} not found"})
+                        return
+                    plan = prepare_playbook_execution(
+                        pb,
+                        environment=environment,
+                        runtime_secrets=runtime_secrets,
+                        override_variables=override_vars,
+                        allowlist=self.server.allowlist,
+                        resolve_dns=self.server.resolve_dns,
+                        dns_resolver=self.server.dns_resolver,
+                    )
+                    profile_id = body.get("profile_id") or (
+                        environment.get("default_profile_id") if environment else None
+                    )
+                    save_profile_id = body.get("save_profile_id")
+                    if save_profile_id is None and plan.save_profile and profile_id:
+                        save_profile_id = profile_id
+                    run = self.server.runner.submit_run(
+                        target_url=plan.target_url,
+                        goal=plan.display_goal,
+                        title=body.get("title") or plan.playbook_name,
+                        mode=body.get("mode", "auto"),
+                        profile_id=profile_id,
+                        save_profile_id=save_profile_id,
+                        max_steps=body.get("max_steps") if body.get("max_steps") is not None else plan.max_steps,
+                        timeout_sec=(
+                            body.get("timeout_sec") if body.get("timeout_sec") is not None else plan.timeout_sec
+                        ),
+                        choice_backend=body.get("choice_backend"),
+                        verifiers=body.get("verifiers") if body.get("verifiers") is not None else plan.verifiers,
+                        upload_files=body.get("upload_files"),
+                        runtime_goal=plan.runtime_goal,
+                        secret_values=plan.secret_values,
+                        metadata={
+                            "environment_id": environment["id"] if environment else None,
+                            "playbook_id": plan.playbook_id,
+                        },
+                    )
+                else:
+                    assert environment is not None
+                    merged_vars = {
+                        "BASE_URL": str(environment["base_url"]).rstrip("/"),
+                        "ENV_ID": str(environment["id"]),
+                        "ENV_NAME": str(environment["name"]),
+                        **(environment.get("variables") or {}),
+                        **override_vars,
+                    }
+                    raw_url = body.get("target_url") or body.get("url_path") or "/"
+                    resolved_url = resolve_target_url(
+                        str(raw_url),
+                        base_url=environment["base_url"],
+                        variables=merged_vars,
+                        forbidden_keys=frozenset(runtime_secrets.keys()),
+                    )
+                    target_url = self.server.allowlist.validate(
+                        resolved_url,
+                        resolve_dns=self.server.resolve_dns,
+                        dns_resolver=self.server.dns_resolver,
+                    )
+                    rendered_goal = render_goal_for_execution(
+                        body.get("goal", ""),
+                        variables=merged_vars,
+                        secrets_map=runtime_secrets,
+                    )
+                    all_secrets = tuple(
+                        dict.fromkeys([*rendered_goal.secret_values, *(v for v in runtime_secrets.values() if v)])
+                    )
+                    profile_id = body.get("profile_id") or environment.get("default_profile_id")
+                    run = self.server.runner.submit_run(
+                        target_url=target_url,
+                        goal=rendered_goal.display_goal,
+                        title=body.get("title"),
+                        mode=body.get("mode", "auto"),
+                        profile_id=profile_id,
+                        save_profile_id=body.get("save_profile_id"),
+                        max_steps=body.get("max_steps"),
+                        timeout_sec=body.get("timeout_sec"),
+                        choice_backend=body.get("choice_backend"),
+                        verifiers=body.get("verifiers"),
+                        upload_files=body.get("upload_files"),
+                        runtime_goal=rendered_goal.runtime_goal,
+                        secret_values=all_secrets,
+                        metadata={"environment_id": environment["id"]},
+                    )
+            except TargetNotAllowedError as exc:
+                self._send_json(403, {"error": str(exc)})
+                return
+            except (TemplateRenderError, SecretDecryptionError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            self._send_json(201, {"run": run})
+            return
+
         raw_url = body.get("target_url")
         try:
             target_url = self.server.allowlist.validate(
@@ -413,6 +722,197 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(201, {"run": run})
+
+    def _handle_create_environment(self) -> None:
+        try:
+            body = self._read_json_body(required=True)
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        try:
+            env = self.server.env_store.create_environment(
+                env_id=body.get("id", ""),
+                name=body.get("name", ""),
+                base_url=body.get("base_url", ""),
+                description=body.get("description", ""),
+                default_profile_id=body.get("default_profile_id"),
+                variables=body.get("variables"),
+                secrets_map=body.get("secrets"),
+            )
+        except DuplicateResourceError as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(201, {"environment": env})
+
+    def _handle_update_environment(self, env_id: str) -> None:
+        try:
+            body = self._read_json_body(required=True)
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        try:
+            env = self.server.env_store.update_environment(
+                env_id,
+                name=body.get("name") if "name" in body else None,
+                description=body.get("description") if "description" in body else None,
+                base_url=body.get("base_url") if "base_url" in body else None,
+                default_profile_id=body["default_profile_id"] if "default_profile_id" in body else ...,
+                variables=body.get("variables") if "variables" in body else None,
+                secrets_patch=body.get("secrets") if "secrets" in body else None,
+            )
+        except EnvironmentNotFoundError:
+            self._send_json(404, {"error": "Environment not found"})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(200, {"environment": env})
+
+    def _handle_create_playbook(self) -> None:
+        try:
+            body = self._read_json_body(required=True)
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        try:
+            pb = self.server.playbook_store.create_playbook(
+                playbook_id=body.get("id", ""),
+                name=body.get("name", ""),
+                description=body.get("description", ""),
+                category=body.get("category", "custom"),
+                url_path=body.get("url_path", "/"),
+                goal_template=body.get("goal_template", ""),
+                verifiers=body.get("verifiers"),
+                default_variables=body.get("default_variables"),
+                max_steps=body.get("max_steps"),
+                timeout_sec=body.get("timeout_sec"),
+                save_profile=body.get("save_profile", False),
+            )
+        except DuplicateResourceError as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(201, {"playbook": pb})
+
+    def _handle_update_playbook(self, playbook_id: str) -> None:
+        try:
+            body = self._read_json_body(required=True)
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        try:
+            pb = self.server.playbook_store.update_playbook(
+                playbook_id,
+                name=body.get("name") if "name" in body else None,
+                description=body.get("description") if "description" in body else None,
+                category=body.get("category") if "category" in body else None,
+                url_path=body.get("url_path") if "url_path" in body else None,
+                goal_template=body.get("goal_template") if "goal_template" in body else None,
+                verifiers=body["verifiers"] if "verifiers" in body else ...,
+                default_variables=body["default_variables"] if "default_variables" in body else ...,
+                max_steps=body["max_steps"] if "max_steps" in body else ...,
+                timeout_sec=body["timeout_sec"] if "timeout_sec" in body else ...,
+                save_profile=body.get("save_profile") if "save_profile" in body else None,
+            )
+        except PlaybookNotFoundError:
+            self._send_json(404, {"error": "Playbook not found"})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(200, {"playbook": pb})
+
+    def _handle_clone_playbook(self, source_id: str) -> None:
+        try:
+            body = self._read_json_body(required=True)
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        try:
+            pb = self.server.playbook_store.clone_playbook(
+                source_id,
+                new_id=body.get("id", ""),
+                name=body.get("name"),
+                description=body.get("description"),
+            )
+        except PlaybookNotFoundError:
+            self._send_json(404, {"error": "Playbook not found"})
+            return
+        except DuplicateResourceError as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(201, {"playbook": pb})
+
+    def _handle_run_suite(self) -> None:
+        try:
+            body = self._read_json_body(required=True)
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        try:
+            suite_run = self.server.suite_runner.submit_suite(
+                playbook_ids=body.get("playbook_ids"),
+                environment_id=body.get("environment_id"),
+                title=body.get("title"),
+                profile_id=body.get("profile_id"),
+                variables=body.get("variables"),
+                mode=body.get("mode", "auto"),
+                choice_backend=body.get("choice_backend"),
+                stop_on_failure=body.get("stop_on_failure", True),
+            )
+        except (EnvironmentNotFoundError, PlaybookNotFoundError) as exc:
+            self._send_json(404, {"error": str(exc)})
+            return
+        except TargetNotAllowedError as exc:
+            self._send_json(403, {"error": str(exc)})
+            return
+        except (TemplateRenderError, SecretDecryptionError, ValueError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(201, {"suite_run": suite_run})
+
+    def _handle_cancel_suite(self, suite_run_id: str) -> None:
+        try:
+            suite_run = self.server.suite_runner.cancel_suite(suite_run_id)
+        except SuiteRunNotFoundError:
+            self._send_json(404, {"error": "Suite run not found"})
+            return
+        except InvalidSuiteStateError as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        self._send_json(200, {"suite_run": suite_run})
 
     def _handle_run_control(self, run_id: str, action: str) -> None:
         try:
@@ -532,6 +1032,7 @@ def create_server(
     clock: Callable[[], float] | None = None,
     wall_clock: Callable[[], float] | None = None,
     sse_heartbeat_sec: float = 15.0,
+    secrets_key: str | bytes | None = None,
 ) -> IntranetHTTPServer:
     cfg = auth_config or AuthConfig.from_env()
     auth = AuthManager(cfg, clock=clock, wall_clock=wall_clock)
@@ -555,6 +1056,8 @@ def create_server(
         raise StartupAuthError("JEV_MAX_CONCURRENT_RUNS must be >= 1")
 
     store = RunStore(resolved_db)
+    env_store = EnvironmentStore(store, secrets_key=secrets_key)
+    playbook_store = PlaybookStore(store)
     runner = RunManager(
         store,
         artifacts_dir=resolved_artifacts,
@@ -563,6 +1066,15 @@ def create_server(
         agent_factory=agent_factory,
         sse_heartbeat_sec=sse_heartbeat_sec,
     )
+    suite_runner = SuiteRunner(
+        run_store=store,
+        env_store=env_store,
+        playbook_store=playbook_store,
+        runner=runner,
+        allowlist=allowlist,
+        resolve_dns=resolve_dns,
+        dns_resolver=dns_resolver,
+    )
     try:
         return IntranetHTTPServer(
             (cfg.bind_host, cfg.port),
@@ -570,11 +1082,15 @@ def create_server(
             allowlist=allowlist,
             store=store,
             runner=runner,
+            env_store=env_store,
+            playbook_store=playbook_store,
+            suite_runner=suite_runner,
             profiles_dir=resolved_profiles,
             resolve_dns=resolve_dns,
             dns_resolver=dns_resolver,
         )
     except Exception:
+        suite_runner.shutdown()
         runner.shutdown()
         store.close()
         raise
