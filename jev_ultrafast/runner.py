@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import queue
 import threading
 import time
@@ -13,6 +14,7 @@ from typing import Any
 
 from .agent import Agent
 from .browser import StalePage
+from .model import CHOICE_BACKENDS
 from .profiles import validate_profile_id
 from .store import (
     RUN_MODES,
@@ -85,6 +87,7 @@ class _RunControl:
     def __init__(self, mode: str):
         self.cond = threading.Condition()
         self.mode = mode
+        self.started = False
         self.pause_requested = mode == "step"
         self.cancel_requested = False
         self.step_action: str | None = None  # "execute" | "skip"
@@ -253,7 +256,9 @@ class RunManager:
         cleaned_goal = goal.strip()
         if len(cleaned_goal) > 4000:
             raise ValueError("goal must be <= 4000 characters")
-        if mode not in RUN_MODES:
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        if not isinstance(mode, str) or mode not in RUN_MODES:
             raise ValueError(f"Invalid mode {mode!r}; expected 'auto' or 'step'")
 
         valid_profile = validate_profile_id(profile_id) if profile_id else None
@@ -267,11 +272,18 @@ class RunManager:
                 raise ValueError("max_steps must be an integer >= 1")
             config["max_steps"] = max_steps
         if timeout_sec is not None:
-            if type(timeout_sec) not in (int, float) or timeout_sec <= 0:
-                raise ValueError("timeout_sec must be a positive number")
+            if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
+                raise ValueError("timeout_sec must be a finite positive number")
             config["timeout_sec"] = float(timeout_sec)
         if choice_backend is not None:
-            config["choice_backend"] = str(choice_backend).strip().lower()
+            if not isinstance(choice_backend, str):
+                raise ValueError("choice_backend must be a string")
+            cleaned_backend = choice_backend.strip().lower()
+            if cleaned_backend not in CHOICE_BACKENDS:
+                raise ValueError(
+                    f"Invalid choice_backend {choice_backend!r}; expected one of {', '.join(CHOICE_BACKENDS)}"
+                )
+            config["choice_backend"] = cleaned_backend
         if verifiers is not None:
             config["verifiers"] = list(verifiers)
         if upload_files is not None:
@@ -357,7 +369,7 @@ class RunManager:
         return updated
 
     def step_run(self, run_id: str, *, action: str = "execute") -> dict[str, Any]:
-        if action not in {"execute", "skip"}:
+        if not isinstance(action, str) or action not in {"execute", "skip"}:
             raise ValueError("step action must be 'execute' or 'skip'")
         run = self.store.get_run(run_id)
         if run is None:
@@ -387,11 +399,18 @@ class RunManager:
         with self._controls_lock:
             ctrl = self._controls.get(run_id)
 
-        if run["status"] == "queued":
-            if ctrl is not None:
-                with ctrl.cond:
-                    ctrl.cancel_requested = True
-                    ctrl.cond.notify_all()
+        cancel_immediately = False
+        if ctrl is not None:
+            with ctrl.cond:
+                ctrl.cancel_requested = True
+                ctrl.cond.notify_all()
+                cancel_immediately = not ctrl.started
+        elif run["status"] == "queued":
+            cancel_immediately = True
+
+        if cancel_immediately:
+            with self._controls_lock:
+                self._controls.pop(run_id, None)
             updated = self.store.update_run(
                 run_id,
                 status="cancelled",
@@ -402,10 +421,6 @@ class RunManager:
             self.events.publish(run_id, "done", {"run": updated})
             return updated
 
-        if ctrl is not None:
-            with ctrl.cond:
-                ctrl.cancel_requested = True
-                ctrl.cond.notify_all()
         return self.store.get_run(run_id) or run
 
     def _worker_loop(self) -> None:
@@ -452,7 +467,10 @@ class RunManager:
             return
         with ctrl.cond:
             if ctrl.cancel_requested or run["status"] == "cancelled":
+                with self._controls_lock:
+                    self._controls.pop(run_id, None)
                 return
+            ctrl.started = True
 
         started_mono = time.perf_counter()
         run = self.store.update_run(run_id, status="running", started_at=utc_now_iso())
@@ -551,6 +569,7 @@ class RunManager:
 
                 # Execute the predicted action once; never blindly retry mutations on StalePage.
                 fingerprint = (agent.state.get("page") or {}).get("fingerprint")
+                prev_history_len = len(agent.state.get("history") or [])
                 try:
                     act_snap = agent.command("act", {"fingerprint": fingerprint})
                 except StalePage:
@@ -569,7 +588,7 @@ class RunManager:
                     ctrl.pending_decision = None
 
                 history = act_snap.get("history") or []
-                last_entry = history[-1] if history else None
+                last_entry = history[-1] if len(history) > prev_history_len else None
                 page_after = act_snap.get("page") or {}
                 step_counter += 1
                 frame_name = self._save_frame(run_id, step_counter, page_after.get("screenshot"))

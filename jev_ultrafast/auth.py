@@ -317,8 +317,13 @@ class AuthManager:
         if not payload_b64 or not sig_b64:
             return None
 
+        try:
+            payload_ascii = payload_b64.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+
         expected_sig = _b64url_encode(
-            hmac.new(self._session_secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+            hmac.new(self._session_secret, payload_ascii, hashlib.sha256).digest()
         )
         if not hmac.compare_digest(sig_b64, expected_sig):
             return None
@@ -494,6 +499,10 @@ class TargetAllowlist:
         scheme = parsed.scheme.lower()
         if scheme not in {"http", "https"}:
             raise TargetNotAllowedError(f"Unsupported target URL scheme {parsed.scheme!r}; only http/https allowed")
+        if "\\" in parsed.netloc or "\\" in cleaned.split("?", 1)[0].split("#", 1)[0]:
+            raise TargetNotAllowedError("Target URL must not contain backslashes")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise TargetNotAllowedError("Target URL must not contain embedded userinfo/credentials")
         if not parsed.hostname:
             raise TargetNotAllowedError("Target URL must include a valid host")
         try:

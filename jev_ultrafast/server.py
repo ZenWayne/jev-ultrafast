@@ -535,7 +535,10 @@ def create_server(
 ) -> IntranetHTTPServer:
     cfg = auth_config or AuthConfig.from_env()
     auth = AuthManager(cfg, clock=clock, wall_clock=wall_clock)
-    allowlist = TargetAllowlist(cfg.target_allowlist)
+    try:
+        allowlist = TargetAllowlist(cfg.target_allowlist)
+    except ValueError as exc:
+        raise StartupAuthError(f"Invalid JEV_TARGET_ALLOWLIST: {exc}") from exc
 
     resolved_db = db_path if db_path is not None else os.environ.get("JEV_DB_PATH", "data/jev_workbench.sqlite3")
     resolved_artifacts = (
@@ -548,6 +551,8 @@ def create_server(
             max_concurrent_runs = int(raw_conc)
         except ValueError as exc:
             raise StartupAuthError(f"Invalid JEV_MAX_CONCURRENT_RUNS {raw_conc!r}") from exc
+    if max_concurrent_runs < 1:
+        raise StartupAuthError("JEV_MAX_CONCURRENT_RUNS must be >= 1")
 
     store = RunStore(resolved_db)
     runner = RunManager(

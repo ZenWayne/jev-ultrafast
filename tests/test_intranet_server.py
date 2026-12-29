@@ -20,6 +20,7 @@ from jev_ultrafast.auth import (
     TargetNotAllowedError,
     validate_target_url,
 )
+from jev_ultrafast.browser import StalePage
 from jev_ultrafast.profiles import load_storage_state, save_storage_state
 from jev_ultrafast.server import create_server
 from jev_ultrafast.server import main as server_main
@@ -337,6 +338,8 @@ def test_ssrf_allowlist_and_metadata_blocking() -> None:
         "http://[fd00:ec2::254]/latest/meta-data/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://0.0.0.0:8766/",
+        "http://169.254.169.254\\@127.0.0.1/latest/meta-data/",
+        "http://user:pass@127.0.0.1:3000/",
         "https://evil-mirashot.com/",
         "https://example.com/",
     ]
@@ -524,7 +527,10 @@ def test_auto_run_sse_frames_verifiers_profile_save_and_sqlite_replay(tmp_path: 
             detail = _wait_for_status(client, base_url, run_id, {"passed"})
             assert detail["run"]["verdict"]["verdict"] == "PASS"
             assert detail["run"]["verdict"]["profile_saved"] == "saved-login"
-            assert len(detail["steps"]) >= 3  # step 0 + 2 clicks
+            assert len(detail["steps"]) == 4  # step 0 + 2 clicks + DONE
+            assert detail["steps"][-1]["decision"]["operation"] == "DONE"
+            assert detail["steps"][-1]["action"]["kind"] == "DONE"
+            assert detail["steps"][-1]["page_changed"] is None
 
             # Profile was persisted on disk
             saved_state = load_storage_state("saved-login", profiles_dir=profiles_dir)
@@ -645,5 +651,113 @@ def test_step_mode_skip_execute_pause_resume_and_cancel(tmp_path: Path) -> None:
             cancelled = _wait_for_status(client, base_url, run2_id, {"cancelled"})
             assert cancelled["run"]["stop_reason"] == "cancelled"
             assert created_agents[1].browser.closed is True
+    finally:
+        _stop_test_server(server, thread)
+
+
+def test_review_regressions_auth_validation_queued_cancel_and_stale_page(tmp_path: Path) -> None:
+    # 1) Non-ASCII cookie must return None (401), never raise UnicodeEncodeError
+    auth = AuthManager(AuthConfig(bind_host="127.0.0.1", admin_password="pw", session_secret="sec"))
+    assert auth.verify_session("héllo.sig") is None
+
+    # 2) Invalid allowlist CIDR and max_concurrent_runs < 1 raise StartupAuthError
+    with pytest.raises(StartupAuthError):
+        create_server(
+            auth_config=AuthConfig(
+                bind_host="127.0.0.1",
+                port=0,
+                admin_password="pw",
+                target_allowlist="10.0.0.0/999",
+            ),
+            db_path=tmp_path / "bad_cidr.sqlite3",
+        )
+    with pytest.raises(StartupAuthError):
+        create_server(
+            auth_config=AuthConfig(bind_host="127.0.0.1", port=0, admin_password="pw"),
+            db_path=tmp_path / "bad_conc.sqlite3",
+            max_concurrent_runs=0,
+        )
+
+    # 3) StalePage during act re-observes and re-predicts without blindly retrying; queued cancel doesn't leak controls
+    created_goals: list[str] = []
+
+    class StaleOnceAgent(FakeAgent):
+        def __init__(self, run: dict[str, Any], *, profiles_dir: Path | None = None):
+            super().__init__(run, profiles_dir=profiles_dir, total_clicks=1)
+            self._raised_stale = False
+
+        def command(self, name: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+            if name == "act" and not self._raised_stale:
+                self._raised_stale = True
+                self.state["decision"] = None
+                raise StalePage("Page mutated before click")
+            return super().command(name, body)
+
+    def factory(run: dict[str, Any]) -> FakeAgent:
+        created_goals.append(run["goal"])
+        if "stale" in run["goal"]:
+            return StaleOnceAgent(run, profiles_dir=tmp_path / "profiles")
+        return FakeAgent(run, profiles_dir=tmp_path / "profiles", total_clicks=1)
+
+    server, thread, base_url, _, _ = _start_test_server(tmp_path, agent_factory=factory)
+    try:
+        with httpx.Client() as client:
+            csrf = _login(client, base_url)
+            headers = {"X-CSRF-Token": csrf}
+
+            # Malformed field types & invalid choice_backend return 400 cleanly
+            for bad_payload in [
+                {"target_url": "http://127.0.0.1:3000", "goal": "x", "title": 123},
+                {"target_url": "http://127.0.0.1:3000", "goal": "x", "mode": ["auto"]},
+                {"target_url": "http://127.0.0.1:3000", "goal": "x", "choice_backend": "bogus"},
+            ]:
+                resp = client.post(f"{base_url}/api/runs", headers=headers, json=bad_payload)
+                assert resp.status_code == 400, f"Expected 400 for {bad_payload}, got {resp.status_code}"
+
+            # StalePage run recovers cleanly and completes
+            stale_resp = client.post(
+                f"{base_url}/api/runs",
+                headers=headers,
+                json={"target_url": "http://127.0.0.1:3000", "goal": "stale recovery test"},
+            )
+            assert stale_resp.status_code == 201
+            stale_id = stale_resp.json()["run"]["id"]
+            stale_detail = _wait_for_status(client, base_url, stale_id, {"passed"})
+            assert stale_detail["run"]["status"] == "passed"
+
+            # Block the single worker with a step-mode run, enqueue a second run, and cancel the queued run
+            blocker = client.post(
+                f"{base_url}/api/runs",
+                headers=headers,
+                json={"target_url": "http://127.0.0.1:3000", "goal": "blocker", "mode": "step"},
+            )
+            blocker_id = blocker.json()["run"]["id"]
+            _wait_for_status(client, base_url, blocker_id, {"paused"})
+
+            # Unhashable step action returns 400 cleanly
+            bad_step = client.post(
+                f"{base_url}/api/runs/{blocker_id}/step",
+                headers=headers,
+                json={"action": ["execute"]},
+            )
+            assert bad_step.status_code == 400
+
+            queued = client.post(
+                f"{base_url}/api/runs",
+                headers=headers,
+                json={"target_url": "http://127.0.0.1:3000", "goal": "should-never-start"},
+            )
+            queued_id = queued.json()["run"]["id"]
+            cancel_q = client.post(f"{base_url}/api/runs/{queued_id}/cancel", headers=headers)
+            assert cancel_q.status_code == 200
+            assert cancel_q.json()["run"]["status"] == "cancelled"
+            assert queued_id not in server.runner._controls
+
+            # Release blocker so worker drains the queue and confirms cancelled run never starts
+            client.post(f"{base_url}/api/runs/{blocker_id}/cancel", headers=headers)
+            _wait_for_status(client, base_url, blocker_id, {"cancelled"})
+            time.sleep(0.1)
+            assert "should-never-start" not in created_goals
+            assert client.get(f"{base_url}/api/runs/{queued_id}").json()["run"]["status"] == "cancelled"
     finally:
         _stop_test_server(server, thread)
