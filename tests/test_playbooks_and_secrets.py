@@ -745,3 +745,80 @@ def test_single_run_with_playbook_and_suite_cancel(tmp_path: Path):
             assert any(item["status"] == "skipped" for item in final_suite["items"])
     finally:
         server.close_all()
+
+
+def test_review_round1_regressions_secrets_precedence_symlinks_and_input_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("JEV_SECRETS_KEY", raising=False)
+
+    # F1: Encrypted secrets take precedence over plaintext variables and remain masked in display_goal
+    rendered = render_goal_for_execution(
+        "Use {{TEST_ACCOUNT_PASSWORD}} and {{PROJECT_PREFIX}}",
+        variables={"TEST_ACCOUNT_PASSWORD": "plaintext-override", "PROJECT_PREFIX": "smoke"},
+        secrets_map={"TEST_ACCOUNT_PASSWORD": "RealEncryptedSecret!1"},
+    )
+    assert "RealEncryptedSecret!1" in rendered.runtime_goal
+    assert "plaintext-override" not in rendered.runtime_goal
+    assert "RealEncryptedSecret!1" not in rendered.display_goal
+    assert "plaintext-override" not in rendered.display_goal
+    assert rendered.display_goal == f"Use {REDACTED_MASK} and smoke"
+
+    # F5: Symlinked .jev_secrets.key is rejected; AAD with '|' cannot collide
+    target_key = tmp_path / "other.key"
+    target_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+    sym_dir = tmp_path / "symdb"
+    sym_dir.mkdir()
+    (sym_dir / ".jev_secrets.key").symlink_to(target_key)
+    with pytest.raises(ValueError, match="symlink"):
+        SecretBox.from_env_or_db_path(sym_dir / "db.sqlite3")
+
+    box = SecretBox(b"super-secret-master-key-bytes")
+    ct = box.encrypt("val", aad=b"a|b")
+    with pytest.raises(SecretDecryptionError):
+        box.decrypt(ct, aad=b"a")
+
+    # F2, F3, F4: HTTP input validation for malformed types and explicit nulls
+    server, _thread, base_url = _start_test_server(tmp_path)
+    try:
+        with httpx.Client() as client:
+            csrf = _login(client, base_url)
+            headers = {"X-CSRF-Token": csrf}
+
+            # F2: Non-string title / profile_id / environment_id in POST /api/suites/run -> 400 (not 500)
+            for bad_payload in (
+                {"playbook_ids": ["vm-02-create-project-and-chat"], "title": 123},
+                {"playbook_ids": ["vm-02-create-project-and-chat"], "profile_id": 456},
+                {"playbook_ids": ["vm-02-create-project-and-chat"], "environment_id": 789},
+            ):
+                resp = client.post(f"{base_url}/api/suites/run", headers=headers, json=bad_payload)
+                assert resp.status_code == 400, f"Expected 400 for {bad_payload}, got {resp.status_code}"
+
+            # F3: Non-string environment_id / playbook_id / target_url in POST /api/runs -> 400
+            for bad_run in (
+                {"environment_id": 123, "goal": "test"},
+                {"playbook_id": 123},
+                {"environment_id": "video-maker-local-k3s", "target_url": 123, "goal": "test"},
+                {"environment_id": "video-maker-local-k3s", "url_path": ["bad"], "goal": "test"},
+            ):
+                resp = client.post(f"{base_url}/api/runs", headers=headers, json=bad_run)
+                assert resp.status_code == 400, f"Expected 400 for {bad_run}, got {resp.status_code}"
+
+            # F4: Explicit null on required fields in PUT /api/environments/{id} and PUT /api/playbooks/{id} -> 400
+            for bad_env_put in ({"name": None}, {"base_url": None}, {"variables": None}, {"secrets": None}):
+                resp = client.put(
+                    f"{base_url}/api/environments/video-maker-local-k3s",
+                    headers=headers,
+                    json=bad_env_put,
+                )
+                assert resp.status_code == 400, f"Expected 400 for {bad_env_put}, got {resp.status_code}"
+
+            for bad_pb_put in ({"name": None}, {"goal_template": None}, {"save_profile": None}):
+                resp = client.put(
+                    f"{base_url}/api/playbooks/vm-02-create-project-and-chat",
+                    headers=headers,
+                    json=bad_pb_put,
+                )
+                assert resp.status_code == 400, f"Expected 400 for {bad_pb_put}, got {resp.status_code}"
+    finally:
+        server.close_all()

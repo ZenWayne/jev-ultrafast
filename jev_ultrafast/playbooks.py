@@ -466,16 +466,16 @@ class PlaybookStore:
         self,
         playbook_id: str,
         *,
-        name: Any = None,
-        description: Any = None,
-        category: Any = None,
-        url_path: Any = None,
-        goal_template: Any = None,
+        name: Any = ...,
+        description: Any = ...,
+        category: Any = ...,
+        url_path: Any = ...,
+        goal_template: Any = ...,
         verifiers: Any = ...,
         default_variables: Any = ...,
         max_steps: Any = ...,
         timeout_sec: Any = ...,
-        save_profile: Any = None,
+        save_profile: Any = ...,
     ) -> dict[str, Any]:
         valid_id = validate_slug(playbook_id, kind="playbook_id")
         now = utc_now_iso()
@@ -485,18 +485,18 @@ class PlaybookStore:
                 raise PlaybookNotFoundError(f"Playbook {valid_id!r} not found")
             current = self._row_to_playbook(row)
             fields = _validate_playbook_fields(
-                name=current["name"] if name is None else name,
-                description=current["description"] if description is None else description,
-                category=current["category"] if category is None else category,
-                url_path=current["url_path"] if url_path is None else url_path,
-                goal_template=current["goal_template"] if goal_template is None else goal_template,
+                name=current["name"] if name is ... else name,
+                description=current["description"] if description is ... else description,
+                category=current["category"] if category is ... else category,
+                url_path=current["url_path"] if url_path is ... else url_path,
+                goal_template=current["goal_template"] if goal_template is ... else goal_template,
                 verifiers=current["verifiers"] if verifiers is ... else verifiers,
                 default_variables=(
                     current["default_variables"] if default_variables is ... else default_variables
                 ),
                 max_steps=current["max_steps"] if max_steps is ... else max_steps,
                 timeout_sec=current["timeout_sec"] if timeout_sec is ... else timeout_sec,
-                save_profile=current["save_profile"] if save_profile is None else save_profile,
+                save_profile=current["save_profile"] if save_profile is ... else save_profile,
             )
             self._conn.execute(
                 """
@@ -846,6 +846,12 @@ class SuiteRunner:
             raise ValueError(f"Invalid mode {mode!r}; expected 'auto' or 'step'")
         if not isinstance(stop_on_failure, bool):
             raise ValueError("stop_on_failure must be a boolean")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        if profile_id is not None and not isinstance(profile_id, str):
+            raise ValueError("profile_id must be a string")
+        if environment_id is not None and not isinstance(environment_id, str):
+            raise ValueError("environment_id must be a string")
 
         cleaned_backend: str | None = None
         if choice_backend is not None:

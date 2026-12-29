@@ -183,14 +183,17 @@ class SecretBox:
 
         key_path = Path(db_str).expanduser().resolve().parent / ".jev_secrets.key"
         key_path.parent.mkdir(parents=True, exist_ok=True)
+        if key_path.is_symlink():
+            raise ValueError(f"Secret key file must not be a symlink: {key_path}")
         if key_path.is_file():
             raw = key_path.read_bytes().strip()
             if len(raw) >= 16:
                 return cls(raw)
 
         generated = secrets.token_urlsafe(32).encode("ascii")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(key_path, flags, 0o600)
             try:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(generated)
@@ -205,6 +208,8 @@ class SecretBox:
                 raise
             return cls(generated)
         except FileExistsError:
+            if key_path.is_symlink():
+                raise ValueError(f"Secret key file must not be a symlink: {key_path}") from None
             raw = key_path.read_bytes().strip()
             return cls(raw)
 
@@ -233,7 +238,8 @@ class SecretBox:
         nonce = secrets.token_bytes(16)
         enc_key, mac_key = self._derive_keys(nonce)
         ciphertext = self._xor_stream(enc_key, plaintext.encode("utf-8"))
-        tag = hmac.new(mac_key, b"v1|" + aad + b"|" + nonce + ciphertext, hashlib.sha256).digest()
+        aad_framed = len(aad).to_bytes(4, "big") + aad
+        tag = hmac.new(mac_key, b"v1|" + aad_framed + nonce + ciphertext, hashlib.sha256).digest()
         return self.PREFIX + _b64url_encode(nonce + ciphertext + tag)
 
     def decrypt(self, token: str, *, aad: bytes = b"") -> str:
@@ -249,7 +255,8 @@ class SecretBox:
         tag = blob[-32:]
         ciphertext = blob[16:-32]
         enc_key, mac_key = self._derive_keys(nonce)
-        expected_tag = hmac.new(mac_key, b"v1|" + aad + b"|" + nonce + ciphertext, hashlib.sha256).digest()
+        aad_framed = len(aad).to_bytes(4, "big") + aad
+        expected_tag = hmac.new(mac_key, b"v1|" + aad_framed + nonce + ciphertext, hashlib.sha256).digest()
         if not hmac.compare_digest(tag, expected_tag):
             raise SecretDecryptionError("Secret authentication failed (wrong key or tampered ciphertext)")
         plaintext = self._xor_stream(enc_key, ciphertext)
@@ -380,8 +387,6 @@ def render_goal_for_execution(
 
     def _replace_runtime(match: re.Match[str]) -> str:
         key = match.group(1)
-        if key in variables:
-            return str(variables[key])
         if key in sec:
             val = str(sec[key])
             if key not in used_secret_keys:
@@ -389,6 +394,8 @@ def render_goal_for_execution(
             if val and val not in used_secret_values:
                 used_secret_values.append(val)
             return val
+        if key in variables:
+            return str(variables[key])
         if key not in missing:
             missing.append(key)
         return match.group(0)
@@ -402,10 +409,10 @@ def render_goal_for_execution(
 
     def _replace_display(match: re.Match[str]) -> str:
         key = match.group(1)
-        if key in variables:
-            return str(variables[key])
         if key in sec:
             return REDACTED_MASK
+        if key in variables:
+            return str(variables[key])
         return match.group(0)
 
     display_goal = PLACEHOLDER_RE.sub(_replace_display, template)
@@ -675,6 +682,8 @@ class EnvironmentStore:
         if not isinstance(description, str):
             raise ValueError("description must be a string")
         valid_url = validate_environment_base_url(base_url)
+        if default_profile_id is not None and not isinstance(default_profile_id, str):
+            raise ValueError("default_profile_id must be a string or null")
         valid_profile = validate_profile_id(default_profile_id) if default_profile_id else None
         valid_vars = validate_variables_dict(variables)
         now = utc_now_iso()
@@ -712,12 +721,12 @@ class EnvironmentStore:
         self,
         env_id: str,
         *,
-        name: Any = None,
-        description: Any = None,
-        base_url: Any = None,
+        name: Any = ...,
+        description: Any = ...,
+        base_url: Any = ...,
         default_profile_id: Any = ...,
-        variables: Any = None,
-        secrets_patch: Any = None,
+        variables: Any = ...,
+        secrets_patch: Any = ...,
     ) -> dict[str, Any]:
         valid_id = validate_slug(env_id, kind="environment_id")
         now = utc_now_iso()
@@ -727,31 +736,40 @@ class EnvironmentStore:
                 raise EnvironmentNotFoundError(f"Environment {valid_id!r} not found")
 
             new_name = row["name"]
-            if name is not None:
+            if name is not ...:
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("name must be a non-empty string")
                 new_name = name.strip()
 
             new_description = row["description"]
-            if description is not None:
+            if description is not ...:
                 if not isinstance(description, str):
                     raise ValueError("description must be a string")
                 new_description = description.strip()
 
             new_url = row["base_url"]
-            if base_url is not None:
+            if base_url is not ...:
                 new_url = validate_environment_base_url(base_url)
 
             new_profile = row["default_profile_id"]
             if default_profile_id is not ...:
+                if default_profile_id is not None and not isinstance(default_profile_id, str):
+                    raise ValueError("default_profile_id must be a string or null")
                 new_profile = validate_profile_id(default_profile_id) if default_profile_id else None
 
             new_vars = _loads_json(row["variables_json"], {})
-            if variables is not None:
+            if variables is not ...:
+                if not isinstance(variables, dict):
+                    raise ValueError("variables must be a JSON object")
                 new_vars = validate_variables_dict(variables)
 
             existing_secrets = _loads_json(row["secrets_json"], {})
-            new_secrets = self._encrypt_secrets_patch(valid_id, existing_secrets, secrets_patch, now=now)
+            if secrets_patch is not ...:
+                if not isinstance(secrets_patch, dict):
+                    raise ValueError("secrets must be a JSON object")
+                new_secrets = self._encrypt_secrets_patch(valid_id, existing_secrets, secrets_patch, now=now)
+            else:
+                new_secrets = existing_secrets
 
             self._conn.execute(
                 """

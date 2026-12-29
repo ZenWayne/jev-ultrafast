@@ -583,22 +583,32 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
         playbook_id = body.get("playbook_id")
         raw_variables = body.get("variables")
 
-        if playbook_id or env_id:
+        if env_id is not None and not isinstance(env_id, str):
+            self._send_json(400, {"error": "environment_id must be a string"})
+            return
+        if playbook_id is not None and not isinstance(playbook_id, str):
+            self._send_json(400, {"error": "playbook_id must be a string"})
+            return
+
+        env_id_clean = env_id.strip() if isinstance(env_id, str) else ""
+        playbook_id_clean = playbook_id.strip() if isinstance(playbook_id, str) else ""
+
+        if playbook_id_clean or env_id_clean:
             try:
                 override_vars = validate_variables_dict(raw_variables)
                 environment = None
                 runtime_secrets: dict[str, str] = {}
-                if env_id:
-                    environment = self.server.env_store.get_environment(str(env_id))
+                if env_id_clean:
+                    environment = self.server.env_store.get_environment(env_id_clean)
                     if environment is None:
-                        self._send_json(404, {"error": f"Environment {env_id!r} not found"})
+                        self._send_json(404, {"error": f"Environment {env_id_clean!r} not found"})
                         return
                     runtime_secrets = self.server.env_store.resolve_runtime_secrets(environment["id"])
 
-                if playbook_id:
-                    pb = self.server.playbook_store.get_playbook(str(playbook_id))
+                if playbook_id_clean:
+                    pb = self.server.playbook_store.get_playbook(playbook_id_clean)
                     if pb is None:
-                        self._send_json(404, {"error": f"Playbook {playbook_id!r} not found"})
+                        self._send_json(404, {"error": f"Playbook {playbook_id_clean!r} not found"})
                         return
                     plan = prepare_playbook_execution(
                         pb,
@@ -645,9 +655,15 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
                         **(environment.get("variables") or {}),
                         **override_vars,
                     }
-                    raw_url = body.get("target_url") or body.get("url_path") or "/"
+                    raw_target_url = body.get("target_url")
+                    raw_url_path = body.get("url_path")
+                    if raw_target_url is not None and not isinstance(raw_target_url, str):
+                        raise ValueError("target_url must be a string")
+                    if raw_url_path is not None and not isinstance(raw_url_path, str):
+                        raise ValueError("url_path must be a string")
+                    raw_url = (raw_target_url or "").strip() or (raw_url_path or "").strip() or "/"
                     resolved_url = resolve_target_url(
-                        str(raw_url),
+                        raw_url,
                         base_url=environment["base_url"],
                         variables=merged_vars,
                         forbidden_keys=frozenset(runtime_secrets.keys()),
@@ -764,12 +780,12 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
         try:
             env = self.server.env_store.update_environment(
                 env_id,
-                name=body.get("name") if "name" in body else None,
-                description=body.get("description") if "description" in body else None,
-                base_url=body.get("base_url") if "base_url" in body else None,
+                name=body["name"] if "name" in body else ...,
+                description=body["description"] if "description" in body else ...,
+                base_url=body["base_url"] if "base_url" in body else ...,
                 default_profile_id=body["default_profile_id"] if "default_profile_id" in body else ...,
-                variables=body.get("variables") if "variables" in body else None,
-                secrets_patch=body.get("secrets") if "secrets" in body else None,
+                variables=body["variables"] if "variables" in body else ...,
+                secrets_patch=body["secrets"] if "secrets" in body else ...,
             )
         except EnvironmentNotFoundError:
             self._send_json(404, {"error": "Environment not found"})
@@ -824,16 +840,16 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
         try:
             pb = self.server.playbook_store.update_playbook(
                 playbook_id,
-                name=body.get("name") if "name" in body else None,
-                description=body.get("description") if "description" in body else None,
-                category=body.get("category") if "category" in body else None,
-                url_path=body.get("url_path") if "url_path" in body else None,
-                goal_template=body.get("goal_template") if "goal_template" in body else None,
+                name=body["name"] if "name" in body else ...,
+                description=body["description"] if "description" in body else ...,
+                category=body["category"] if "category" in body else ...,
+                url_path=body["url_path"] if "url_path" in body else ...,
+                goal_template=body["goal_template"] if "goal_template" in body else ...,
                 verifiers=body["verifiers"] if "verifiers" in body else ...,
                 default_variables=body["default_variables"] if "default_variables" in body else ...,
                 max_steps=body["max_steps"] if "max_steps" in body else ...,
                 timeout_sec=body["timeout_sec"] if "timeout_sec" in body else ...,
-                save_profile=body.get("save_profile") if "save_profile" in body else None,
+                save_profile=body["save_profile"] if "save_profile" in body else ...,
             )
         except PlaybookNotFoundError:
             self._send_json(404, {"error": "Playbook not found"})
