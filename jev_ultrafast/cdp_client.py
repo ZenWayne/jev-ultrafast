@@ -235,6 +235,8 @@ def _should_disable_sandbox() -> bool:
         return True
     if Path("/.dockerenv").exists():
         return True
+    if os.environ.get("KUBERNETES_SERVICE_HOST", "").strip():
+        return True
     if os.environ.get("CI", "").strip().lower() in {"1", "true"}:
         return True
     if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":

@@ -6,12 +6,15 @@ import base64
 import re
 import threading
 import time
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from jev_ultrafast import demo as demo_mod
 from jev_ultrafast.auth import AuthConfig
+from jev_ultrafast.cdp_client import _should_disable_sandbox
 from jev_ultrafast.runner import _summarize_decision, _summarize_elements
 from jev_ultrafast.server import create_server
 
@@ -310,10 +313,12 @@ def test_dockerfile_and_k3s_manifest_contract():
     assert "fonts-noto-cjk" in dockerfile
     assert "uv sync --frozen" in dockerfile
     assert "JEV_BROWSER_MODE=headless" in dockerfile
+    assert "JEV_CHROME_NO_SANDBOX=true" in dockerfile
     assert "/healthz" in dockerfile
 
     k8s_yaml = (REPO_ROOT / "deploy" / "k8s" / "jev-ultrafast.yaml").read_text(encoding="utf-8")
     assert "name: jev-qa" in k8s_yaml
+    assert 'JEV_CHROME_NO_SANDBOX: "true"' in k8s_yaml
     assert 'infra.video-maker.internal/gc-protect: "true"' in k8s_yaml
     assert "type: NodePort" in k8s_yaml
     assert "nodePort: 30866" in k8s_yaml
@@ -324,3 +329,44 @@ def test_dockerfile_and_k3s_manifest_contract():
     # Ensure no real plaintext API keys or hardcoded secret literals exist in manifest
     assert not re.search(r"sk-[A-Za-z0-9]{16,}", k8s_yaml)
     assert "kind: Secret" not in k8s_yaml
+
+
+def test_should_disable_sandbox_detects_kubernetes_pod(monkeypatch):
+    monkeypatch.delenv("JEV_CHROME_NO_SANDBOX", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.43.0.1")
+    monkeypatch.setattr("jev_ultrafast.cdp_client.os.geteuid", lambda: 1000)
+    monkeypatch.setattr("jev_ultrafast.cdp_client.Path.exists", lambda _self: False)
+    monkeypatch.setattr("jev_ultrafast.cdp_client.Path.is_file", lambda _self: False)
+    assert _should_disable_sandbox() is True
+
+
+def test_original_loopback_demo_serves_isolated_demo_assets(monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), demo_mod.Handler)
+    port = server.server_address[1]
+    monkeypatch.setattr(demo_mod, "PORT", port)
+    monkeypatch.setattr(demo_mod, "ORIGIN", f"http://127.0.0.1:{port}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            index_resp = client.get(f"http://127.0.0.1:{port}/")
+            assert index_resp.status_code == 200
+            assert f'content="{demo_mod.TOKEN}"' in index_resp.text
+            assert "login-form" not in index_resp.text
+
+            js_resp = client.get(f"http://127.0.0.1:{port}/app.js")
+            assert js_resp.status_code == 200
+            assert "X-Demo-Token" in js_resp.text
+
+            css_resp = client.get(f"http://127.0.0.1:{port}/style.css")
+            assert css_resp.status_code == 200
+
+            fixture_resp = client.get(f"http://127.0.0.1:{port}/fixture.html")
+            assert fixture_resp.status_code == 200
+            assert "<html" in fixture_resp.text
+    finally:
+        server.shutdown()
+        thread.join(timeout=3.0)
+        server.server_close()

@@ -51,6 +51,7 @@ data:
   JEV_PORT: "8766"
   JEV_BROWSER_MODE: "headless"
   JEV_CHROME_PATH: "/usr/bin/chromium"
+  JEV_CHROME_NO_SANDBOX: "true"
   JEV_DB_PATH: "/data/jev_workbench.sqlite3"
   JEV_PROFILES_DIR: "/data/profiles"
   JEV_ARTIFACTS_DIR: "/data/artifacts"

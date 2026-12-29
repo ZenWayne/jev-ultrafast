@@ -262,7 +262,16 @@ function syncComposerHints() {
 
   if (pb) {
     $("playbook-hint").textContent = pb.description || `模板路径：${pb.url_path}`;
-    if (!$("goal-input").dataset.userEdited || $("goal-input").dataset.playbookId !== pb.id) {
+    if (pb.id === "custom-freeform") {
+      if ($("goal-input").dataset.playbookId !== pb.id) {
+        $("goal-input").value = "";
+        $("goal-input").dataset.playbookId = pb.id;
+        $("goal-input").dataset.userEdited = "";
+      }
+      $("target-url").placeholder = env
+        ? `${env.base_url.replace(/\/$/, "")}/studio 或完整目标 URL`
+        : "http://127.0.0.1:3000/studio（必填）";
+    } else if (!$("goal-input").dataset.userEdited || $("goal-input").dataset.playbookId !== pb.id) {
       $("goal-input").value = pb.goal_template || "";
       $("goal-input").dataset.playbookId = pb.id;
       $("goal-input").dataset.userEdited = "";
@@ -287,6 +296,7 @@ async function selectRun(runId) {
   showGlobalError("");
   try {
     const detail = await apiFetch(`/api/runs/${encodeURIComponent(runId)}`);
+    if (state.activeRunId !== runId) return;
     applyRunSnapshot(detail);
     if (state.activeRun && !TERMINAL_STATUSES.has(state.activeRun.status)) {
       connectRunStream(runId);
@@ -294,6 +304,7 @@ async function selectRun(runId) {
       updateSseIndicator("COMPLETED", statusPillClass(state.activeRun?.status));
     }
   } catch (err) {
+    if (state.activeRunId !== runId) return;
     showGlobalError(`读取运行详情失败：${err.message}`);
   }
 }
@@ -428,8 +439,17 @@ function connectRunStream(runId) {
   });
 
   es.onerror = () => {
+    if (state.eventSource !== es) return;
     if (state.activeRun && TERMINAL_STATUSES.has(state.activeRun.status)) {
       closeStream();
+      return;
+    }
+    if (es.readyState === EventSource.CLOSED) {
+      closeStream();
+      updateSseIndicator("DISCONNECTED", "danger");
+      apiFetch("/api/auth/me").catch(() => {
+        /* 401 redirects to login via apiFetch; other errors keep DISCONNECTED state */
+      });
       return;
     }
     updateSseIndicator("RECONNECTING", "warn");
@@ -512,8 +532,9 @@ function renderRunToolbar() {
   const isReplay = state.selectedStepIndex !== null;
   viewBadge.hidden = !isReplay;
   if (isReplay) {
+    const replayStep = state.steps[state.selectedStepIndex];
     viewBadge.className = "pill warn";
-    viewBadge.textContent = `REPLAY #${state.selectedStepIndex}`;
+    viewBadge.textContent = `REPLAY #${replayStep?.step_index ?? state.selectedStepIndex}`;
   }
 
   const isTerminal = TERMINAL_STATUSES.has(run.status);
@@ -557,12 +578,21 @@ function renderWorkspace() {
   const overlayEl = $("targets-overlay");
   overlayEl.hidden = !$("toggle-overlays").checked;
   overlayEl.innerHTML = elements
-    .filter((el) => el && el.box)
+    .filter((el) => {
+      if (!el || !el.box) return false;
+      const b = el.box;
+      return (
+        Number.isFinite(Number(b.left_pct)) &&
+        Number.isFinite(Number(b.top_pct)) &&
+        Number.isFinite(Number(b.width_pct)) &&
+        Number.isFinite(Number(b.height_pct))
+      );
+    })
     .map((el) => {
       const idx = String(el.index ?? el.id ?? "");
       const isHighlighted = idx === selectedIndex || idx === state.hoveredElementIndex;
       const b = el.box;
-      return `<div class="target-box ${isHighlighted ? "selected" : ""}" data-index="${escapeHtml(idx)}" style="left:${b.left_pct}%;top:${b.top_pct}%;width:${b.width_pct}%;height:${b.height_pct}%"><span>${escapeHtml(idx)}</span></div>`;
+      return `<div class="target-box ${isHighlighted ? "selected" : ""}" data-index="${escapeHtml(idx)}" style="left:${Number(b.left_pct)}%;top:${Number(b.top_pct)}%;width:${Number(b.width_pct)}%;height:${Number(b.height_pct)}%"><span>${escapeHtml(idx)}</span></div>`;
     })
     .join("");
 
@@ -894,15 +924,24 @@ async function submitRun(mode) {
   const selectedPb = state.playbooks.find((p) => p.id === pbId);
   const editedGoal = Boolean($("goal-input").dataset.userEdited);
 
-  if (selectedPb && !editedGoal) {
-    body.playbook_id = selectedPb.id;
-    if (selectedPb.id === "custom-freeform") {
-      body.variables = {
-        ...(body.variables || {}),
-        TARGET_URL: targetUrl,
-        GOAL: goal,
-      };
+  if (selectedPb && selectedPb.id === "custom-freeform") {
+    if (!goal) {
+      showGlobalError("使用自定义自由模板时，请输入自然语言测试指令。");
+      return;
     }
+    const resolvedTarget = targetUrl || (envId ? "/" : "");
+    if (!resolvedTarget) {
+      showGlobalError("使用自定义自由模板且未选择环境时，必须填写目标 URL。");
+      return;
+    }
+    body.playbook_id = selectedPb.id;
+    body.variables = {
+      ...(body.variables || {}),
+      TARGET_URL: resolvedTarget,
+      GOAL: goal,
+    };
+  } else if (selectedPb && !editedGoal) {
+    body.playbook_id = selectedPb.id;
   } else {
     if (!goal) {
       showGlobalError("请输入自然语言测试指令，或选择一个预置冒烟模板。");
@@ -1021,6 +1060,17 @@ function setSelectedStep(pos) {
   renderWorkspace();
 }
 
+function updateOverlayHighlights() {
+  const { decision } = getViewedState();
+  const selectedIndex = decision?.target ? String(decision.target).split(":")[0] : null;
+  const overlayEl = $("targets-overlay");
+  if (!overlayEl) return;
+  overlayEl.querySelectorAll(".target-box").forEach((box) => {
+    const idx = box.dataset.index || null;
+    box.classList.toggle("selected", idx === selectedIndex || idx === state.hoveredElementIndex);
+  });
+}
+
 function bindEvents() {
   $("login-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -1110,13 +1160,13 @@ function bindEvents() {
     const idx = row ? row.dataset.elIndex : null;
     if (idx !== state.hoveredElementIndex) {
       state.hoveredElementIndex = idx;
-      renderWorkspace();
+      updateOverlayHighlights();
     }
   });
   $("elements-list").addEventListener("pointerleave", () => {
     if (state.hoveredElementIndex !== null) {
       state.hoveredElementIndex = null;
-      renderWorkspace();
+      updateOverlayHighlights();
     }
   });
 

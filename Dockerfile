@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     JEV_BROWSER_MODE=headless \
     JEV_CHROME_PATH=/usr/bin/chromium \
+    JEV_CHROME_NO_SANDBOX=true \
     JEV_BIND_HOST=0.0.0.0 \
     JEV_PORT=8766 \
     JEV_DB_PATH=/data/jev_workbench.sqlite3 \
