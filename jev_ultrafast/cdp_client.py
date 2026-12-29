@@ -224,6 +224,30 @@ class CDPClient:
         self.close()
 
 
+def _should_disable_sandbox() -> bool:
+    """Detect environments where Chromium's user-namespace sandbox cannot start."""
+    env_flag = os.environ.get("JEV_CHROME_NO_SANDBOX", "").strip().lower()
+    if env_flag in {"1", "true", "yes"}:
+        return True
+    if env_flag in {"0", "false", "no"}:
+        return False
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    if Path("/.dockerenv").exists():
+        return True
+    if os.environ.get("CI", "").strip().lower() in {"1", "true"}:
+        return True
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return True
+    apparmor_userns = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    try:
+        if apparmor_userns.is_file() and apparmor_userns.read_text().strip() == "1":
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _cleanup_managed_chromium(ref: weakref.ReferenceType[ManagedChromium]) -> None:
     instance = ref()
     if instance is not None:
@@ -267,14 +291,7 @@ class ManagedChromium:
         if headless:
             cmd.append("--headless=new")
 
-        use_no_sandbox = no_sandbox
-        if use_no_sandbox is None:
-            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-            use_no_sandbox = (
-                os.environ.get("JEV_CHROME_NO_SANDBOX") == "1"
-                or is_root
-                or Path("/.dockerenv").exists()
-            )
+        use_no_sandbox = _should_disable_sandbox() if no_sandbox is None else no_sandbox
         if use_no_sandbox:
             cmd.append("--no-sandbox")
         cmd.extend(extra_args)
@@ -308,9 +325,10 @@ class ManagedChromium:
                 self._ws_ready.wait(min(0.1, remaining))
 
             if not self.ws_url:
-                tail = "\n".join(self._stderr_lines[-10:])
+                lines = self._stderr_lines
+                excerpt = "\n".join(lines[:5] + ["..."] + lines[-10:]) if len(lines) > 15 else "\n".join(lines)
                 raise RuntimeError(
-                    f"Chromium exited prematurely (code {self.proc.poll()}): {tail}"
+                    f"Chromium exited prematurely (code {self.proc.poll()}): {excerpt}"
                 )
 
             ref = weakref.ref(self)

@@ -240,6 +240,22 @@ def test_managed_chromium_cleans_up_on_premature_exit(monkeypatch, tmp_path):
     assert created_dirs and not created_dirs[0].exists()
 
 
+def test_should_disable_sandbox_detects_ci_and_env_overrides(monkeypatch):
+    from jev_ultrafast.cdp_client import _should_disable_sandbox
+
+    monkeypatch.delenv("JEV_CHROME_NO_SANDBOX", raising=False)
+    monkeypatch.setenv("CI", "true")
+    assert _should_disable_sandbox() is True
+
+    monkeypatch.setenv("JEV_CHROME_NO_SANDBOX", "0")
+    assert _should_disable_sandbox() is False
+
+    monkeypatch.setenv("JEV_CHROME_NO_SANDBOX", "1")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert _should_disable_sandbox() is True
+
+
 # ---------------------------------------------------------------------------
 # 3. Profile (Storage State) management
 # ---------------------------------------------------------------------------
