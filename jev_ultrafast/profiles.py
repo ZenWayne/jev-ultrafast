@@ -134,6 +134,68 @@ def load_storage_state(
     return normalize_storage_state(data)
 
 
+def list_profiles(*, profiles_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return sanitized metadata for stored profiles without exposing cookie or token values."""
+    base = default_profiles_dir(profiles_dir)
+    if not base.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    for child in sorted(base.iterdir(), key=lambda p: p.name):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        try:
+            valid_id = validate_profile_id(child.name)
+            state_path = profile_state_path(valid_id, profiles_dir=base)
+        except ValueError:
+            continue
+        if not state_path.is_file() or state_path.is_symlink():
+            continue
+        try:
+            data = normalize_storage_state(json.loads(state_path.read_text(encoding="utf-8")))
+            entries.append(
+                {
+                    "profile_id": valid_id,
+                    "saved_at": data.get("saved_at"),
+                    "cookie_count": len(data.get("cookies", [])),
+                    "origin_count": len(data.get("origins", [])),
+                }
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            entries.append(
+                {
+                    "profile_id": valid_id,
+                    "saved_at": None,
+                    "cookie_count": 0,
+                    "origin_count": 0,
+                }
+            )
+    return entries
+
+
+def delete_profile(
+    profile_id: str,
+    *,
+    profiles_dir: str | Path | None = None,
+) -> bool:
+    """Safely delete a profile's storage_state.json and empty profile directory."""
+    target = profile_state_path(profile_id, profiles_dir=profiles_dir)
+    profile_dir = target.parent
+    existed = False
+    if target.exists():
+        target.unlink()
+        existed = True
+    if profile_dir.is_dir() and not profile_dir.is_symlink():
+        for leftover in profile_dir.glob(".storage_state.*.tmp"):
+            if not leftover.is_symlink() and leftover.is_file():
+                leftover.unlink(missing_ok=True)
+        try:
+            profile_dir.rmdir()
+            existed = True
+        except OSError:
+            pass
+    return existed
+
+
 def sanitize_cookies_for_cdp(cookies: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Filter cookie dicts down to fields accepted by CDP Network.setCookies."""
     sanitized: list[dict[str, Any]] = []
