@@ -6,9 +6,29 @@
     const id=cache.ids.get(e); cache.nodes.set(id,e); return id;
   };
   for (const [id,e] of cache.nodes) if (!e.isConnected) cache.nodes.delete(id);
-  const safe = e => !['password','file','hidden'].includes(e.type);
+  const isFileInput = e => e.tagName==='INPUT' && e.type==='file';
+  const safe = e => !['password','hidden'].includes(e.type);
   const visible = e => !e.closest('[aria-hidden="true"],[inert]') &&
     e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+  const inViewport = e => {
+    const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+    return r.width>0 && r.height>0 && x>=0 && y>=0 && x<innerWidth && y<innerHeight ? r : null;
+  };
+  const fileTrigger = e => {
+    if (!isFileInput(e) || e.matches(':disabled') || e.closest('[aria-disabled="true"],[inert]')) return null;
+    if (visible(e) && inViewport(e)) return e;
+    for (const label of (e.labels || [])) {
+      if (visible(label) && inViewport(label)) return label;
+    }
+    let container = e.parentElement;
+    for (let depth = 0; depth < 2 && container && container !== document.body; depth++, container = container.parentElement) {
+      if (container.querySelectorAll('input[type="file"]').length > 1) break;
+      const trigger = [...container.querySelectorAll('button,[role="button"],label')]
+        .find(el => visible(el) && inViewport(el));
+      if (trigger) return trigger;
+    }
+    return null;
+  };
   const name = (e,seen=new Set()) => {
     if (!e || seen.has(e)) return '';
     seen.add(e);
@@ -26,6 +46,7 @@
   const selector='a[href],button,input,textarea,select,summary,[contenteditable="true"],'+
     roles.map(role=>'[role="'+role+'"]').join(',');
   const role = e => {
+    if (isFileInput(e)) return 'file';
     const explicit=e.getAttribute('role');
     if (roles.includes(explicit)) return explicit;
     if (e.tagName==='BUTTON' || e.tagName==='SUMMARY') return 'button';
@@ -43,9 +64,20 @@
   };
   cache.pageKey=()=>[performance.timeOrigin,location.href,scrollX,scrollY,innerWidth,innerHeight,
     [...document.querySelectorAll('input,textarea,select')].filter(safe)
-      .map(e=>[identity(e),e.value,e.checked,e.selectedIndex,e.disabled,e.readOnly])];
+      .map(e=>isFileInput(e)
+        ? [identity(e),[...(e.files||[])].map(f=>f.name),e.disabled]
+        : [identity(e),e.value,e.checked,e.selectedIndex,e.disabled,e.readOnly])];
   cache.guard=e=>{
-    if (!e?.isConnected || !visible(e)) return null;
+    if (!e?.isConnected) return null;
+    if (isFileInput(e)) {
+      const trigger=fileTrigger(e);
+      if (!trigger) return null;
+      const scope=trigger.closest('form,dialog,[role="dialog"],article,li,tr,[role="row"]') || trigger.parentElement;
+      return [identity(e),'file',name(e)||name(trigger),
+        [...(e.files||[])].map(f=>f.name).join(','),e.accept||'',Boolean(e.multiple),
+        e.matches(':disabled'),e.getAttribute('aria-disabled'),scope?.innerText?.slice(0,6000)||''];
+    }
+    if (!visible(e)) return null;
     const scope=e.closest('form,dialog,[role="dialog"],article,li,tr,[role="row"]') || e.parentElement;
     return [identity(e),role(e),name(e),e.value??null,e.checked??null,e.selectedIndex??null,
       e.readOnly??null,e.matches(':disabled'),e.getAttribute('aria-disabled'),
@@ -54,7 +86,23 @@
   };
   const actions=[];
   for (const e of document.querySelectorAll(selector)) {
-    if (!safe(e) || !visible(e) || e.matches(':disabled') || e.closest('[aria-disabled="true"]')) continue;
+    if (!safe(e)) continue;
+    if (isFileInput(e)) {
+      const trigger=fileTrigger(e);
+      if (!trigger) continue;
+      const r=trigger.getBoundingClientRect();
+      const label=name(e) || (trigger!==e ? name(trigger) : '') || 'Upload file';
+      const value=e.files?.length ? [...e.files].map(f=>f.name).join(', ') : '';
+      actions.push({
+        node:identity(e),role:'file',label,
+        rect:{x:r.x,y:r.y,w:r.width,h:r.height},
+        kind:'upload',value,
+        accept:e.getAttribute('accept')||'',
+        multiple:Boolean(e.multiple),
+      });
+      continue;
+    }
+    if (!visible(e) || e.matches(':disabled') || e.closest('[aria-disabled="true"]')) continue;
     const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2, rname=role(e);
     if (!rname || r.width<=0 || r.height<=0 || x<0 || y<0 || x>=innerWidth || y>=innerHeight) continue;
     if (rname==='gridcell' && e.querySelector('button,[role="button"]')) continue;
