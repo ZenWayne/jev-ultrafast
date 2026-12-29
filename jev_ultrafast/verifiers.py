@@ -222,9 +222,9 @@ def _verify_element_visible(rule: dict[str, Any], page: dict[str, Any]) -> tuple
 
     matches = []
     for el in elements:
-        el_role = str(el.get("role", ""))
-        el_label = str(el.get("label", ""))
-        el_value = str(el.get("value", ""))
+        el_role = "" if el.get("role") is None else str(el.get("role"))
+        el_label = "" if el.get("label") is None else str(el.get("label"))
+        el_value = "" if el.get("value") is None else str(el.get("value"))
         if role is not None and el_role.lower() != role.strip().lower():
             continue
         if label_contains is not None and label_contains.lower() not in el_label.lower():
@@ -427,7 +427,7 @@ def _verify_video_playable(
     for video in matched:
         raw_ready_state = _finite_number(video.get("ready_state"))
         duration = _finite_number(video.get("duration"))
-        has_valid_duration = duration is not None and duration > float(min_duration)
+        has_valid_duration = duration is not None and duration > 0 and duration >= float(min_duration)
         has_error = bool(video.get("error"))
         if raw_ready_state is not None and raw_ready_state >= 2 and has_valid_duration and not has_error:
             ready.append(video)

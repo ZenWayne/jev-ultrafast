@@ -26,7 +26,7 @@ def _is_valid_number(value):
 
 def _reasoning_payload(base, reasoning_env):
     reasoning = {"thinking": {"type": "disabled"}} if "api.deepseek.com/" in base else {"reasoning": {"effort": "low"}}
-    if reasoning_env == "none":
+    if (reasoning_env or "").strip().lower() == "none":
         reasoning = {"reasoning": {"enabled": False}}
     return reasoning
 
@@ -92,7 +92,7 @@ def validate_choice(answer, ids, *, provider="TypeSafe"):
             and abs(sum(probabilities.values()) - 1) < 0.02
             and probabilities[answer["choice"]] >= max(probabilities.values()) - 1e-6
         )
-    except (KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError):
         valid = False
     if not valid:
         raise ValueError(f"Invalid {provider} response; no action executed.")
@@ -231,7 +231,7 @@ def _choose_typesafe(
     if available_fixtures:
         state_payload["available_fixtures"] = list(available_fixtures)
     body = {
-        "model": os.environ.get("TYPESAFE_MODEL", "jev-latest"),
+        "model": os.environ.get("TYPESAFE_MODEL", "").strip() or "jev-latest",
         "state": state_payload,
         "questions": questions,
     }
@@ -303,9 +303,10 @@ def _choose_openai_compat(
         or os.environ.get("TEXT_MODEL", "").strip()
         or "deepseek-chat"
     )
-    reasoning_env = os.environ.get("CHOICE_MODEL_REASONING")
-    if reasoning_env is None:
-        reasoning_env = os.environ.get("TEXT_MODEL_REASONING")
+    reasoning_env = (
+        os.environ.get("CHOICE_MODEL_REASONING", "").strip()
+        or os.environ.get("TEXT_MODEL_REASONING", "").strip()
+    )
     reasoning = _reasoning_payload(base, reasoning_env)
 
     user_payload = {
@@ -504,9 +505,9 @@ def field_text(context):
     key = os.environ.get("TEXT_MODEL_API_KEY")
     if not key:
         raise ValueError("TYPE_TEXT needs TEXT_MODEL_API_KEY; no text is hardcoded or guessed by the executor.")
-    base = os.environ.get("TEXT_MODEL_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-    model = os.environ.get("TEXT_MODEL", "deepseek-chat")
-    reasoning = _reasoning_payload(base, os.environ.get("TEXT_MODEL_REASONING"))
+    base = (os.environ.get("TEXT_MODEL_BASE_URL", "").strip() or "https://api.deepseek.com/v1").rstrip("/")
+    model = os.environ.get("TEXT_MODEL", "").strip() or "deepseek-chat"
+    reasoning = _reasoning_payload(base, os.environ.get("TEXT_MODEL_REASONING", "").strip())
     started = time.perf_counter()
     result = post_json(
         base + "/chat/completions",

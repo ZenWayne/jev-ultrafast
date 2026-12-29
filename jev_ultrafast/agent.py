@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .browser import Browser, StalePage
-from .model import action_space, choose, field_context, field_text
+from .model import CHOICE_BACKENDS, action_space, choose, field_context, field_text
 from .questions import (
     DEFAULT_MAX_CONSECUTIVE_WAITS,
     DEFAULT_WAIT_BACKOFF_FACTOR,
@@ -93,6 +93,12 @@ class Agent:
         )
         if not _is_int(resolved_max_wait_steps) or resolved_max_wait_steps < 1:
             raise ValueError("max_wait_steps must be an integer >= 1")
+        if choice_backend is not None:
+            cleaned_backend = str(choice_backend).strip().lower() or "auto"
+            if cleaned_backend not in CHOICE_BACKENDS:
+                raise ValueError(
+                    f"Invalid choice_backend {choice_backend!r}; expected one of {', '.join(CHOICE_BACKENDS)}"
+                )
         if verifiers is not None:
             validate_verifier_rules(verifiers)
 
@@ -265,6 +271,8 @@ class Agent:
             wait_steps = sum(1 for h in state["history"] if h.get("kind") == "wait")
             non_wait_decisions = max(0, len(state["decisions"]) - wait_steps)
             if non_wait_decisions >= self._max_decisions():
+                state["status"] = "blocked"
+                state["stop_reason"] = "decision_budget"
                 raise ValueError("Reached the demo's model-call budget")
             choose_kwargs: dict[str, Any] = {}
             choice_backend = getattr(self, "choice_backend", None)
@@ -302,6 +310,11 @@ class Agent:
                 return self.snapshot()
             action = next(a for a in page["actions"] if a["id"] == selected)
             is_wait = action["kind"] == "wait"
+            if is_wait and int(state.get("wait_steps", 0)) >= self._max_wait_steps():
+                state["status"] = "blocked"
+                state["stop_reason"] = "wait_limit"
+                state["elapsed_ms"] = round((time.perf_counter() - state["started_at"]) * 1000)
+                return self.snapshot()
             action_steps = sum(1 for h in state["history"] if h.get("kind") != "wait")
             if not is_wait and action_steps >= self._max_steps():
                 state["status"] = "blocked"

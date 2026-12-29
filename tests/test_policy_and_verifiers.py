@@ -775,3 +775,84 @@ def test_verifiers_reject_bool_media_fields_and_upload_ignores_empty_key():
     a = make_mock_agent(upload_files={"": "fixtures/wrong.png", "DEFAULT": "fixtures/default.png"})
     resolved = a._resolve_upload_files({"label": "Reference Image"})
     assert resolved == "fixtures/default.png"
+
+
+# ---------------------------------------------------------------------------
+# 5. Round 2 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_blank_choice_model_reasoning_falls_back_to_text_model_reasoning(monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setenv("TEXT_MODEL_API_KEY", "sk-text")
+    monkeypatch.setenv("TEXT_MODEL_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("TEXT_MODEL", "inception/mercury-2.5")
+    monkeypatch.setenv("TEXT_MODEL_REASONING", "none")
+    # Mirrors .env.example where CHOICE_MODEL_REASONING= is present as an empty string
+    monkeypatch.setenv("CHOICE_MODEL_REASONING", "")
+
+    captured = []
+
+    def fake_post(url, key, body):
+        captured.append(body)
+        return openai_reply({"operation": "WAIT", "target": None, "confidence": 0.9})
+
+    monkeypatch.setattr(model, "post_json", fake_post)
+    d = model.choose(sample_page(), "Wait for video", [])
+    assert d["operation"] == "WAIT"
+    assert captured[0]["reasoning"] == {"enabled": False}
+
+
+def test_agent_init_validates_choice_backend_before_launching_browser(monkeypatch):
+    browser_ctor = Mock()
+    monkeypatch.setattr(agent_mod, "Browser", browser_ctor)
+    with pytest.raises(ValueError, match="Invalid choice_backend"):
+        agent_mod.Agent("https://app.internal", "Test goal", choice_backend="openai")
+    browser_ctor.assert_not_called()
+
+
+def test_max_wait_steps_and_decision_budget_enforce_terminal_stop_state():
+    # Pre-wait guard stops cleanly even if a previous post-wait observe() raised StalePage
+    a = make_mock_agent(max_consecutive_waits=50, wait_min_sec=0.1, wait_max_sec=0.1)
+    a.max_wait_steps = 2
+    a.state["wait_steps"] = 2
+    a.state["decision"] = wait_decision()
+    snap = a.command("act", {"fingerprint": a.state["page"]["fingerprint"]})
+    assert snap["status"] == "blocked"
+    assert snap["stop_reason"] == "wait_limit"
+    a.browser.act.assert_not_called()
+
+    # Decision budget in predict sets blocked + decision_budget before raising
+    a2 = make_mock_agent(max_steps=1)
+    a2.max_decisions = 1
+    a2.state["decisions"] = [click_decision()]
+    with pytest.raises(ValueError, match="model-call budget"):
+        a2.command("predict", {})
+    assert a2.state["status"] == "blocked"
+    assert a2.state["stop_reason"] == "decision_budget"
+
+
+def test_video_min_duration_inclusive_and_element_visible_ignores_none_fields():
+    media = {
+        "images": [],
+        "videos": [
+            {"src": "/clip.mp4", "ready_state": 3, "duration": 5.0, "error": None, "visible": True},
+        ],
+    }
+    report = evaluate_verifiers(
+        [{"type": "video_playable", "min_ready": 1, "min_duration": 5.0}],
+        page=sample_page(),
+        media=media,
+        agent_status="done",
+    )
+    assert report["verdict"] == "PASS"
+
+    page_with_none = sample_page()
+    page_with_none["elements"] = [{"index": "1", "role": "button", "label": "Submit", "value": None}]
+    report_el = evaluate_verifiers(
+        [{"type": "element_visible", "value_contains": "none"}],
+        page=page_with_none,
+        agent_status="done",
+    )
+    assert report_el["verdict"] == "FAIL"
+    assert report_el["results"][0]["evidence"]["matched_count"] == 0
