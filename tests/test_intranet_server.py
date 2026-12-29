@@ -761,3 +761,70 @@ def test_review_regressions_auth_validation_queued_cancel_and_stale_page(tmp_pat
             assert client.get(f"{base_url}/api/runs/{queued_id}").json()["run"]["status"] == "cancelled"
     finally:
         _stop_test_server(server, thread)
+
+
+def test_review_round2_malformed_ipv6_url_and_xff_rate_limit(tmp_path: Path) -> None:
+    # 1) Malformed IPv6 URLs must raise TargetNotAllowedError (403) instead of uncaught ValueError (500)
+    allowlist = TargetAllowlist("127.0.0.1,localhost,::1")
+    for bad_url in ("http://[::1/", "http://127.0.0.1]/"):
+        with pytest.raises(TargetNotAllowedError):
+            validate_target_url(bad_url, allowlist=allowlist, resolve_dns=False)
+
+    # 2) With trust_proxy=True, rate limiting must key off the rightmost X-Forwarded-For entry
+    #    so clients cannot spoof the leftmost entry to bypass LoginRateLimiter.
+    cfg = AuthConfig(
+        bind_host="127.0.0.1",
+        port=0,
+        admin_username="admin",
+        admin_password="s3cr3t-pass!",
+        session_secret="test-session-secret-0123456789",
+        trust_proxy=True,
+        rate_limit_max_failures=2,
+        rate_limit_base_backoff_sec=30.0,
+    )
+    server = create_server(
+        auth_config=cfg,
+        db_path=tmp_path / "r2.sqlite3",
+        artifacts_dir=tmp_path / "artifacts",
+        profiles_dir=tmp_path / "profiles",
+        agent_factory=lambda run: FakeAgent(run, profiles_dir=tmp_path / "profiles"),
+        resolve_dns=False,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    try:
+        with httpx.Client() as client:
+            # Spoofed leftmost XFF changes on every request, but proxy-appended rightmost IP is constant
+            for spoofed in ("198.51.100.1", "198.51.100.2"):
+                resp = client.post(
+                    f"{base_url}/api/auth/login",
+                    headers={"X-Forwarded-For": f"{spoofed}, 10.20.30.40"},
+                    json={"username": "admin", "password": "wrong"},
+                )
+                assert resp.status_code == 401
+
+            blocked = client.post(
+                f"{base_url}/api/auth/login",
+                headers={"X-Forwarded-For": "198.51.100.3, 10.20.30.40"},
+                json={"username": "admin", "password": "s3cr3t-pass!"},
+            )
+            assert blocked.status_code == 429
+
+            # Different real client IP behind proxy can still log in and gets 403 on malformed IPv6 target_url
+            login_ok = client.post(
+                f"{base_url}/api/auth/login",
+                headers={"X-Forwarded-For": "10.20.30.41"},
+                json={"username": "admin", "password": "s3cr3t-pass!"},
+            )
+            assert login_ok.status_code == 200
+            csrf = login_ok.json()["csrf_token"]
+            bad_ipv6_resp = client.post(
+                f"{base_url}/api/runs",
+                headers={"X-CSRF-Token": csrf, "X-Forwarded-For": "10.20.30.41"},
+                json={"target_url": "http://[::1/", "goal": "test"},
+            )
+            assert bad_ipv6_resp.status_code == 403
+    finally:
+        _stop_test_server(server, thread)

@@ -495,7 +495,10 @@ class TargetAllowlist:
         if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
             raise TargetNotAllowedError("Target URL is empty or contains control characters")
 
-        parsed = urlsplit(cleaned)
+        try:
+            parsed = urlsplit(cleaned)
+        except ValueError as exc:
+            raise TargetNotAllowedError(f"Invalid target URL: {exc}") from exc
         scheme = parsed.scheme.lower()
         if scheme not in {"http", "https"}:
             raise TargetNotAllowedError(f"Unsupported target URL scheme {parsed.scheme!r}; only http/https allowed")

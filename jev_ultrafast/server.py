@@ -94,9 +94,9 @@ class IntranetRequestHandler(BaseHTTPRequestHandler):
         if self.server.auth.config.trust_proxy:
             forwarded = self.headers.get("X-Forwarded-For", "").strip()
             if forwarded:
-                first = forwarded.split(",", 1)[0].strip()
-                if first:
-                    return first
+                hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+                if hops:
+                    return hops[-1]
         return str(self.client_address[0])
 
     def _is_secure_request(self) -> bool:
