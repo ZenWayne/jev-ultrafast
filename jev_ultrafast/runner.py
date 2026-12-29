@@ -14,6 +14,7 @@ from typing import Any
 
 from .agent import Agent
 from .browser import StalePage
+from .environments import SecretRedactor
 from .model import CHOICE_BACKENDS
 from .profiles import validate_profile_id
 from .store import (
@@ -95,6 +96,12 @@ class _RunControl:
         self.pending_decision: dict[str, Any] | None = None
         self.latest_frame_name: str | None = None
         self.latest_telemetry: dict[str, Any] | None = None
+
+
+class _RuntimeContext:
+    def __init__(self, *, runtime_goal: str | None = None, redactor: SecretRedactor | None = None):
+        self.runtime_goal = runtime_goal
+        self.redactor = redactor or SecretRedactor()
 
 
 def _summarize_elements(elements: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -198,6 +205,7 @@ class RunManager:
 
         self._controls_lock = threading.Lock()
         self._controls: dict[str, _RunControl] = {}
+        self._runtime_contexts: dict[str, _RuntimeContext] = {}
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._shutdown = threading.Event()
         self._workers: list[threading.Thread] = []
@@ -250,12 +258,22 @@ class RunManager:
         choice_backend: str | None = None,
         verifiers: Sequence[dict[str, Any]] | None = None,
         upload_files: Any = None,
+        runtime_goal: str | None = None,
+        secret_values: Sequence[str] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("goal must be a non-empty string")
         cleaned_goal = goal.strip()
         if len(cleaned_goal) > 4000:
             raise ValueError("goal must be <= 4000 characters")
+        cleaned_runtime_goal: str | None = None
+        if runtime_goal is not None:
+            if not isinstance(runtime_goal, str) or not runtime_goal.strip():
+                raise ValueError("runtime_goal must be a non-empty string")
+            cleaned_runtime_goal = runtime_goal.strip()
+            if len(cleaned_runtime_goal) > 4000:
+                raise ValueError("runtime_goal must be <= 4000 characters")
         if title is not None and not isinstance(title, str):
             raise ValueError("title must be a string")
         if not isinstance(mode, str) or mode not in RUN_MODES:
@@ -265,6 +283,8 @@ class RunManager:
         valid_save_profile = validate_profile_id(save_profile_id) if save_profile_id else None
         if verifiers is not None:
             validate_verifier_rules(verifiers)
+
+        redactor = SecretRedactor(secret_values or ())
 
         config: dict[str, Any] = {}
         if max_steps is not None:
@@ -285,17 +305,22 @@ class RunManager:
                 )
             config["choice_backend"] = cleaned_backend
         if verifiers is not None:
-            config["verifiers"] = list(verifiers)
+            config["verifiers"] = redactor.redact_obj(list(verifiers))
         if upload_files is not None:
             config["upload_files"] = upload_files
+        if metadata:
+            for k, v in metadata.items():
+                if v is not None and k not in config:
+                    config[k] = redactor.redact_obj(v)
 
+        safe_goal = redactor.redact_text(cleaned_goal)
         run_id = f"run_{uuid.uuid4().hex[:16]}"
-        cleaned_title = (title or "").strip() or cleaned_goal[:80]
+        cleaned_title = redactor.redact_text((title or "").strip() or safe_goal[:80])
         run = self.store.create_run(
             run_id=run_id,
             title=cleaned_title,
-            target_url=target_url,
-            goal=cleaned_goal,
+            target_url=redactor.redact_text(target_url),
+            goal=safe_goal,
             mode=mode,
             status="queued",
             profile_id=valid_profile,
@@ -303,8 +328,10 @@ class RunManager:
             config=config,
         )
         ctrl = _RunControl(mode=mode)
+        rt_ctx = _RuntimeContext(runtime_goal=cleaned_runtime_goal, redactor=redactor)
         with self._controls_lock:
             self._controls[run_id] = ctrl
+            self._runtime_contexts[run_id] = rt_ctx
 
         self.events.publish(run_id, "status", {"run": run})
         self._queue.put(run_id)
@@ -411,6 +438,7 @@ class RunManager:
         if cancel_immediately:
             with self._controls_lock:
                 self._controls.pop(run_id, None)
+                self._runtime_contexts.pop(run_id, None)
             updated = self.store.update_run(
                 run_id,
                 status="cancelled",
@@ -462,13 +490,18 @@ class RunManager:
     def _execute_run(self, run_id: str) -> None:
         with self._controls_lock:
             ctrl = self._controls.get(run_id)
+            rt_ctx = self._runtime_contexts.get(run_id) or _RuntimeContext()
+        redactor = rt_ctx.redactor
         run = self.store.get_run(run_id)
         if run is None or ctrl is None:
+            with self._controls_lock:
+                self._runtime_contexts.pop(run_id, None)
             return
         with ctrl.cond:
             if ctrl.cancel_requested or run["status"] == "cancelled":
                 with self._controls_lock:
                     self._controls.pop(run_id, None)
+                    self._runtime_contexts.pop(run_id, None)
                 return
             ctrl.started = True
 
@@ -479,12 +512,13 @@ class RunManager:
         agent: Any = None
         step_counter = 0
         try:
-            agent = self._agent_factory(run)
+            agent_run = dict(run, goal=rt_ctx.runtime_goal) if rt_ctx.runtime_goal is not None else run
+            agent = self._agent_factory(agent_run)
             snap = agent.snapshot()
             initial_page = snap.get("page") or {}
             initial_frame = self._save_frame(run_id, 0, initial_page.get("screenshot"))
-            initial_elements = _summarize_elements(snap.get("elements"))
-            initial_telemetry = _collect_telemetry(agent)
+            initial_elements = redactor.redact_obj(_summarize_elements(snap.get("elements")))
+            initial_telemetry = redactor.redact_obj(_collect_telemetry(agent))
             with ctrl.cond:
                 ctrl.latest_elements = initial_elements
                 ctrl.latest_frame_name = initial_frame
@@ -493,8 +527,8 @@ class RunManager:
             step0 = self.store.append_step(
                 run_id,
                 step_index=0,
-                url=initial_page.get("url"),
-                page_title=initial_page.get("title"),
+                url=redactor.redact_obj(initial_page.get("url")),
+                page_title=redactor.redact_obj(initial_page.get("title")),
                 elements_summary=initial_elements,
                 decision=None,
                 action={"kind": "observe", "action": "Initial page observation"},
@@ -526,8 +560,8 @@ class RunManager:
                         break
                     raise exc
 
-                decision_summary = _summarize_decision(pred_snap.get("decision"))
-                elements_summary = _summarize_elements(pred_snap.get("elements"))
+                decision_summary = redactor.redact_obj(_summarize_decision(pred_snap.get("decision")))
+                elements_summary = redactor.redact_obj(_summarize_elements(pred_snap.get("elements")))
                 with ctrl.cond:
                     ctrl.latest_elements = elements_summary
                     ctrl.pending_decision = decision_summary
@@ -592,8 +626,8 @@ class RunManager:
                 page_after = act_snap.get("page") or {}
                 step_counter += 1
                 frame_name = self._save_frame(run_id, step_counter, page_after.get("screenshot"))
-                elements_after = _summarize_elements(act_snap.get("elements"))
-                telemetry_after = _collect_telemetry(agent)
+                elements_after = redactor.redact_obj(_summarize_elements(act_snap.get("elements")))
+                telemetry_after = redactor.redact_obj(_collect_telemetry(agent))
                 elapsed_ms = int(act_snap.get("elapsed_ms") or round((time.perf_counter() - started_mono) * 1000))
 
                 with ctrl.cond:
@@ -602,7 +636,7 @@ class RunManager:
                         ctrl.latest_frame_name = frame_name
                     ctrl.latest_telemetry = telemetry_after
 
-                action_payload = (
+                raw_action_payload = (
                     {
                         "action": last_entry.get("action"),
                         "kind": last_entry.get("kind"),
@@ -613,11 +647,12 @@ class RunManager:
                     if last_entry
                     else {"kind": decision_summary.get("operation") if decision_summary else "terminal"}
                 )
+                action_payload = redactor.redact_action_payload(raw_action_payload)
                 step_record = self.store.append_step(
                     run_id,
                     step_index=step_counter,
-                    url=page_after.get("url"),
-                    page_title=page_after.get("title"),
+                    url=redactor.redact_obj(page_after.get("url")),
+                    page_title=redactor.redact_obj(page_after.get("title")),
                     elements_summary=elements_after,
                     decision=decision_summary,
                     action=action_payload,
@@ -635,7 +670,7 @@ class RunManager:
             with ctrl.cond:
                 was_cancelled = ctrl.cancel_requested or self._shutdown.is_set()
 
-            telemetry_final = _collect_telemetry(agent)
+            telemetry_final = redactor.redact_obj(_collect_telemetry(agent))
             if was_cancelled:
                 final_run = self.store.update_run(
                     run_id,
@@ -683,8 +718,9 @@ class RunManager:
                     agent.browser.save_profile(save_profile_id, profiles_dir=self.profiles_dir)
                     verdict["profile_saved"] = save_profile_id
                 except Exception as exc:
-                    verdict["profile_save_error"] = str(exc)
+                    verdict["profile_save_error"] = redactor.redact_text(str(exc))
 
+            verdict = redactor.redact_obj(verdict)
             final_run = self.store.update_run(
                 run_id,
                 status=final_status,
@@ -703,7 +739,7 @@ class RunManager:
                 run_id,
                 status="failed",
                 stop_reason="error",
-                error_message=str(exc),
+                error_message=redactor.redact_text(str(exc)),
                 finished_at=utc_now_iso(),
                 elapsed_ms=elapsed_ms,
             )
@@ -717,6 +753,7 @@ class RunManager:
                     pass
             with self._controls_lock:
                 self._controls.pop(run_id, None)
+                self._runtime_contexts.pop(run_id, None)
 
     def shutdown(self, *, timeout: float = 5.0) -> None:
         self._shutdown.set()

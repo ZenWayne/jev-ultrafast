@@ -364,3 +364,11 @@ class RunStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
