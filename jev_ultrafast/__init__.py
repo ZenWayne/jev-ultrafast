@@ -7,7 +7,7 @@ from .fixtures import resolve_fixture_path, resolve_fixture_paths
 from .model import normalize_probabilities, resolve_choice_backend
 from .profiles import load_storage_state, save_storage_state, validate_profile_id
 from .telemetry import TelemetryCollector
-from .verifiers import SUPPORTED_VERIFIER_TYPES, evaluate_verifiers, verify_browser
+from .verifiers import SUPPORTED_VERIFIER_TYPES, evaluate_verifiers, validate_verifier_rules, verify_browser
 
 __all__ = [
     "Agent",
@@ -27,5 +27,6 @@ __all__ = [
     "resolve_fixture_paths",
     "save_storage_state",
     "validate_profile_id",
+    "validate_verifier_rules",
     "verify_browser",
 ]

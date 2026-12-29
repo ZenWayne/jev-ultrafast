@@ -113,8 +113,8 @@ def normalize_probabilities(raw_probs, chosen, ids, *, confidence=None):
         if any(not _is_valid_number(v) or v < 0 for v in raw_probs.values()):
             raise ValueError("Invalid OpenAI-compat response: probabilities must be finite non-negative numbers.")
         total = sum(float(v) for v in raw_probs.values())
-        if total <= 0:
-            raise ValueError("Invalid OpenAI-compat response: probabilities sum must be positive.")
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("Invalid OpenAI-compat response: probabilities sum must be finite and positive.")
         probs = {k: float(raw_probs.get(k, 0.0)) / total for k in id_list}
         if probs[chosen] < max(probs.values()) - 1e-6:
             raise ValueError("Invalid OpenAI-compat response: chosen option does not have highest probability.")

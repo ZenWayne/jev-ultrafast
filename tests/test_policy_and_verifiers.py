@@ -660,3 +660,118 @@ def test_verifier_rejects_unknown_type_and_bad_regex():
 
     with pytest.raises(ValueError, match="Invalid verifier regex"):
         evaluate_verifiers([{"type": "url_regex", "pattern": "[unclosed"}], page=sample_page())
+
+
+# ---------------------------------------------------------------------------
+# 4. Round 1 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_agent_run_yields_verification_on_terminal_snapshot_and_empty_verifiers_fail_closed(monkeypatch):
+    rules = [{"type": "url_contains", "value": "/projects/p-123"}]
+    a = make_mock_agent(verifiers=rules)
+    done_decision = {
+        "choice": "DONE",
+        "operation": "DONE",
+        "target": None,
+        "confidence": 0.99,
+        "probabilities": {"DONE": 0.99},
+        "latency_ms": 5,
+        "usage": {},
+    }
+    monkeypatch.setattr(agent_mod, "choose", Mock(return_value=done_decision))
+    states = list(a.run())
+    assert states[-1]["status"] == "done"
+    assert states[-1]["verification"] is not None
+    assert states[-1]["verification"]["verdict"] == "PASS"
+
+    # Explicit empty verifiers=[] must still run verify() and fail closed
+    a_empty = make_mock_agent(verifiers=[])
+    states_empty = list(a_empty.run())
+    assert states_empty[-1]["status"] == "done"
+    assert states_empty[-1]["verification"] is not None
+    assert states_empty[-1]["verification"]["verdict"] == "FAIL"
+    assert states_empty[-1]["verification"]["passed"] is False
+
+
+def test_max_wait_steps_bounds_ticking_clock_wait_loop():
+    a = make_mock_agent(max_consecutive_waits=50, wait_min_sec=0.1, wait_max_sec=0.1)
+    a.max_wait_steps = 4
+    for i in range(4):
+        # Simulate a live clock changing the page on every single WAIT so consecutive_waits keeps resetting
+        a.browser.observe.return_value = sample_page(text=f"Elapsed 00:0{i + 1}")
+        a.state["decision"] = wait_decision()
+        a.command("act", {"fingerprint": a.state["page"]["fingerprint"]})
+    assert a.state["consecutive_waits"] == 0
+    assert a.state["wait_steps"] == 4
+    assert a.state["status"] == "blocked"
+    assert a.state["stop_reason"] == "wait_limit"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_sec": float("nan")},
+        {"timeout_sec": float("inf")},
+        {"wait_min_sec": float("nan")},
+        {"wait_max_sec": float("inf")},
+        {"wait_backoff_factor": float("nan")},
+        {"max_steps": True},
+        {"max_consecutive_waits": True},
+        {"max_wait_steps": 0},
+    ],
+)
+def test_agent_init_rejects_non_finite_and_bool_budgets_before_launching_browser(monkeypatch, kwargs):
+    browser_ctor = Mock()
+    monkeypatch.setattr(agent_mod, "Browser", browser_ctor)
+    with pytest.raises(ValueError):
+        agent_mod.Agent("https://app.internal", "Test goal", **kwargs)
+    browser_ctor.assert_not_called()
+
+
+def test_agent_init_and_verify_browser_validate_verifiers_fail_fast(monkeypatch):
+    browser_ctor = Mock()
+    monkeypatch.setattr(agent_mod, "Browser", browser_ctor)
+    with pytest.raises(ValueError, match="Unknown verifier type"):
+        agent_mod.Agent("https://app.internal", "Test goal", verifiers=[{"type": "css_eval"}])
+    browser_ctor.assert_not_called()
+
+    fake_browser = Mock()
+    with pytest.raises(ValueError, match="Invalid verifier regex"):
+        verify_browser(fake_browser, [{"type": "url_regex", "pattern": "[bad"}])
+    fake_browser.observe.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_wait", [float("nan"), float("inf"), True])
+def test_browser_act_rejects_non_finite_and_bool_wait_sec(monkeypatch, bad_wait):
+    b = Browser.__new__(Browser)
+    b.fresh = Mock(return_value=True)
+    sleep_mock = Mock()
+    monkeypatch.setattr("jev_ultrafast.browser.time.sleep", sleep_mock)
+    with pytest.raises(ValueError, match="wait_sec must be >= 0 and finite"):
+        b.act({"id": "wait", "kind": "wait"}, sample_page(), wait_sec=bad_wait)
+    sleep_mock.assert_not_called()
+
+
+def test_normalize_probabilities_rejects_sum_overflow():
+    with pytest.raises(ValueError, match="finite and positive"):
+        model.normalize_probabilities({"CLICK": 1e308, "WAIT": 1e308}, "CLICK", ["CLICK", "WAIT"])
+
+
+def test_verifiers_reject_bool_media_fields_and_upload_ignores_empty_key():
+    bad_media = {
+        "images": [{"src": "/a.png", "complete": True, "natural_width": True, "visible": True}],
+        "videos": [{"src": "/a.mp4", "ready_state": "invalid", "duration": 10.0, "error": None, "visible": True}],
+    }
+    report = evaluate_verifiers(
+        [{"type": "images_decoded", "min_ready": 1}, {"type": "video_playable", "min_ready": 1}],
+        page=sample_page(),
+        media=bad_media,
+        agent_status="done",
+    )
+    assert report["verdict"] == "FAIL"
+    assert report["summary"]["failed"] == 2
+
+    a = make_mock_agent(upload_files={"": "fixtures/wrong.png", "DEFAULT": "fixtures/default.png"})
+    resolved = a._resolve_upload_files({"label": "Reference Image"})
+    assert resolved == "fixtures/default.png"

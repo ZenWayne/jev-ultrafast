@@ -63,6 +63,77 @@ def _require_int(value: Any, *, name: str, minimum: int = 0) -> int:
     return value
 
 
+def _finite_number(value: Any) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def validate_verifier_rules(rules: Sequence[dict[str, Any]]) -> None:
+    """Validate declarative verifier rules fail-fast before running browser/agent operations."""
+    if not isinstance(rules, Sequence) or isinstance(rules, (str, bytes, bytearray)):
+        raise ValueError("rules must be a sequence of verifier rule objects")
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            raise ValueError(f"Verifier rule at index {idx} must be a dict")
+        rule_type = rule.get("type")
+        if rule_type not in SUPPORTED_VERIFIER_TYPES:
+            raise ValueError(
+                f"Unknown verifier type {rule_type!r} at index {idx}; supported: {sorted(SUPPORTED_VERIFIER_TYPES)}"
+            )
+        if rule_type == "url_contains":
+            needle = rule.get("value")
+            if not isinstance(needle, str) or not needle:
+                raise ValueError("url_contains requires a non-empty string 'value'")
+        elif rule_type == "url_regex":
+            _compile_regex(rule.get("pattern"), ignore_case=bool(rule.get("ignore_case", False)))
+        elif rule_type == "text_present":
+            _extract_values(rule)
+            if str(rule.get("match", "all")).lower() not in {"all", "any"}:
+                raise ValueError("text_present 'match' must be 'all' or 'any'")
+        elif rule_type == "text_absent":
+            _extract_values(rule)
+        elif rule_type == "element_visible":
+            role = rule.get("role")
+            label_contains = rule.get("label_contains")
+            label_regex = rule.get("label_regex")
+            value_contains = rule.get("value_contains")
+            if not any(v is not None for v in (role, label_contains, label_regex, value_contains)):
+                raise ValueError(
+                    "element_visible requires at least one of 'role', 'label_contains', "
+                    "'label_regex', or 'value_contains'"
+                )
+            if role is not None and (not isinstance(role, str) or not role.strip()):
+                raise ValueError("element_visible 'role' must be a non-empty string")
+            if label_contains is not None and (not isinstance(label_contains, str) or not label_contains):
+                raise ValueError("element_visible 'label_contains' must be a non-empty string")
+            if value_contains is not None and (not isinstance(value_contains, str) or not value_contains):
+                raise ValueError("element_visible 'value_contains' must be a non-empty string")
+            if label_regex is not None:
+                _compile_regex(label_regex, ignore_case=bool(rule.get("ignore_case", True)), field="label_regex")
+            _require_int(rule.get("min_count", 1), name="min_count", minimum=1)
+        elif rule_type == "no_uncaught_js_errors":
+            _compile_patterns(rule.get("ignore_patterns"), field="ignore_patterns")
+        elif rule_type == "no_http_5xx":
+            _compile_patterns(rule.get("ignore_url_patterns"), field="ignore_url_patterns")
+        elif rule_type == "images_decoded":
+            _require_int(rule.get("min_ready", 1), name="min_ready", minimum=0)
+            src_contains = rule.get("src_contains")
+            alt_contains = rule.get("alt_contains")
+            if src_contains is not None and (not isinstance(src_contains, str) or not src_contains):
+                raise ValueError("images_decoded 'src_contains' must be a non-empty string")
+            if alt_contains is not None and (not isinstance(alt_contains, str) or not alt_contains):
+                raise ValueError("images_decoded 'alt_contains' must be a non-empty string")
+        elif rule_type == "video_playable":
+            _require_int(rule.get("min_ready", 1), name="min_ready", minimum=0)
+            min_duration = rule.get("min_duration", 0.0)
+            if _finite_number(min_duration) is None or float(min_duration) < 0:
+                raise ValueError("video_playable 'min_duration' must be a finite number >= 0")
+            src_contains = rule.get("src_contains")
+            if src_contains is not None and (not isinstance(src_contains, str) or not src_contains):
+                raise ValueError("video_playable 'src_contains' must be a non-empty string")
+
+
 def _verify_url_contains(rule: dict[str, Any], page: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     needle = rule.get("value")
     if not isinstance(needle, str) or not needle:
@@ -293,12 +364,14 @@ def _verify_images_decoded(
             continue
         matched.append(img)
 
-    ready = [
-        img
-        for img in matched
-        if bool(img.get("complete")) and int(img.get("natural_width", 0) or 0) > 0
-    ]
-    broken = [img for img in matched if img not in ready]
+    ready = []
+    broken = []
+    for img in matched:
+        width = _finite_number(img.get("natural_width"))
+        if img.get("complete") is True and width is not None and width > 0:
+            ready.append(img)
+        else:
+            broken.append(img)
     passed = len(ready) >= min_ready and (allow_broken or len(broken) == 0)
     message = (
         f"Decoded {len(ready)}/{len(matched)} matching image(s) (min {min_ready})"
@@ -352,13 +425,11 @@ def _verify_video_playable(
     ready = []
     not_ready = []
     for video in matched:
-        ready_state = int(video.get("ready_state", 0) or 0)
-        duration = video.get("duration")
-        has_valid_duration = (
-            type(duration) in (int, float) and math.isfinite(duration) and float(duration) > float(min_duration)
-        )
+        raw_ready_state = _finite_number(video.get("ready_state"))
+        duration = _finite_number(video.get("duration"))
+        has_valid_duration = duration is not None and duration > float(min_duration)
         has_error = bool(video.get("error"))
-        if ready_state >= 2 and has_valid_duration and not has_error:
+        if raw_ready_state is not None and raw_ready_state >= 2 and has_valid_duration and not has_error:
             ready.append(video)
         else:
             not_ready.append(video)
@@ -394,18 +465,11 @@ def evaluate_verifiers(
     agent_status: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate declarative read-only E2E verifier rules and produce a PASS/FAIL/BLOCKED report."""
-    if not isinstance(rules, Sequence) or isinstance(rules, (str, bytes, bytearray)):
-        raise ValueError("rules must be a sequence of verifier rule objects")
+    validate_verifier_rules(rules)
 
     results: list[dict[str, Any]] = []
     for idx, rule in enumerate(rules):
-        if not isinstance(rule, dict):
-            raise ValueError(f"Verifier rule at index {idx} must be a dict")
-        rule_type = rule.get("type")
-        if rule_type not in SUPPORTED_VERIFIER_TYPES:
-            raise ValueError(
-                f"Unknown verifier type {rule_type!r} at index {idx}; supported: {sorted(SUPPORTED_VERIFIER_TYPES)}"
-            )
+        rule_type = rule["type"]
         if rule_type == "url_contains":
             passed, message, evidence = _verify_url_contains(rule, page)
         elif rule_type == "url_regex":
@@ -475,8 +539,7 @@ def verify_browser(
     media: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Perform a fresh read-only inspection on a Browser instance and evaluate verifier rules."""
-    if not isinstance(rules, Sequence) or isinstance(rules, (str, bytes, bytearray)):
-        raise ValueError("rules must be a sequence of verifier rule objects")
+    validate_verifier_rules(rules)
 
     observed_page = page if page is not None else browser.observe(screenshot=False)
     resolved_telemetry = telemetry

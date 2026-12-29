@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,7 +18,15 @@ from .questions import (
     DEFAULT_WAIT_MIN_SEC,
     MAX_STEPS,
 )
-from .verifiers import verify_browser
+from .verifiers import validate_verifier_rules, verify_browser
+
+
+def _is_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _fixture_basenames(files: Any) -> list[str]:
@@ -54,37 +63,51 @@ class Agent:
         wait_max_sec: float = DEFAULT_WAIT_MAX_SEC,
         wait_backoff_factor: float = DEFAULT_WAIT_BACKOFF_FACTOR,
         max_consecutive_waits: int = DEFAULT_MAX_CONSECUTIVE_WAITS,
+        max_wait_steps: int | None = None,
         browser_kwargs: dict[str, Any] | None = None,
         verifiers: Sequence[dict[str, Any]] | None = None,
     ):
         task = goals.strip() if isinstance(goals, str) else "\n".join(goals).strip()
         if not task:
             raise ValueError("Supply a task")
-        if max_steps < 1:
-            raise ValueError("max_steps must be >= 1")
+        if not _is_int(max_steps) or max_steps < 1:
+            raise ValueError("max_steps must be an integer >= 1")
         resolved_max_decisions = max_steps * 2 if max_decisions is None else max_decisions
-        if resolved_max_decisions < 1:
-            raise ValueError("max_decisions must be >= 1")
-        if timeout_sec is not None and timeout_sec <= 0:
-            raise ValueError("timeout_sec must be > 0")
-        if wait_min_sec < 0 or wait_max_sec < wait_min_sec:
+        if not _is_int(resolved_max_decisions) or resolved_max_decisions < 1:
+            raise ValueError("max_decisions must be an integer >= 1")
+        if timeout_sec is not None and (not _is_finite_number(timeout_sec) or timeout_sec <= 0):
+            raise ValueError("timeout_sec must be a finite number > 0")
+        if (
+            not _is_finite_number(wait_min_sec)
+            or not _is_finite_number(wait_max_sec)
+            or wait_min_sec < 0
+            or wait_max_sec < wait_min_sec
+        ):
             raise ValueError("wait_min_sec must be >= 0 and wait_max_sec >= wait_min_sec")
-        if wait_backoff_factor < 1.0:
-            raise ValueError("wait_backoff_factor must be >= 1.0")
-        if max_consecutive_waits < 1:
-            raise ValueError("max_consecutive_waits must be >= 1")
+        if not _is_finite_number(wait_backoff_factor) or wait_backoff_factor < 1.0:
+            raise ValueError("wait_backoff_factor must be a finite number >= 1.0")
+        if not _is_int(max_consecutive_waits) or max_consecutive_waits < 1:
+            raise ValueError("max_consecutive_waits must be an integer >= 1")
+        resolved_max_wait_steps = (
+            max(max_consecutive_waits * 5, 200) if max_wait_steps is None else max_wait_steps
+        )
+        if not _is_int(resolved_max_wait_steps) or resolved_max_wait_steps < 1:
+            raise ValueError("max_wait_steps must be an integer >= 1")
+        if verifiers is not None:
+            validate_verifier_rules(verifiers)
 
         plan = [task]
         self.pending_text = None
-        self.max_steps = int(max_steps)
-        self.max_decisions = int(resolved_max_decisions)
+        self.max_steps = max_steps
+        self.max_decisions = resolved_max_decisions
         self.timeout_sec = float(timeout_sec) if timeout_sec is not None else None
         self.choice_backend = choice_backend
         self.upload_files = upload_files
         self.wait_min_sec = float(wait_min_sec)
         self.wait_max_sec = float(wait_max_sec)
         self.wait_backoff_factor = float(wait_backoff_factor)
-        self.max_consecutive_waits = int(max_consecutive_waits)
+        self.max_consecutive_waits = max_consecutive_waits
+        self.max_wait_steps = resolved_max_wait_steps
         self.verifiers = list(verifiers) if verifiers is not None else None
 
         self.browser = Browser(url, **(browser_kwargs or {}))
@@ -142,6 +165,9 @@ class Agent:
     def _max_consecutive_waits(self) -> int:
         return int(getattr(self, "max_consecutive_waits", DEFAULT_MAX_CONSECUTIVE_WAITS))
 
+    def _max_wait_steps(self) -> int:
+        return int(getattr(self, "max_wait_steps", max(self._max_consecutive_waits() * 5, 200)))
+
     def _remaining_timeout_sec(self) -> float | None:
         timeout = self._timeout_sec()
         started_at = self.state.get("started_at")
@@ -176,14 +202,19 @@ class Agent:
             return None
         if isinstance(configured, dict):
             label = str(action.get("label", "")).lower()
+            default_value = None
+            wildcard_value = None
             for key, value in configured.items():
-                if key not in {"*", "default"} and str(key).lower() in label:
+                key_norm = str(key).strip().lower()
+                if key_norm == "*":
+                    wildcard_value = value
+                elif key_norm == "default":
+                    default_value = value
+                elif key_norm and key_norm in label:
                     return value
-            if "*" in configured:
-                return configured["*"]
-            if "default" in configured:
-                return configured["default"]
-            return None
+            if wildcard_value is not None:
+                return wildcard_value
+            return default_value
         return configured
 
     def snapshot(self) -> dict[str, Any]:
@@ -352,7 +383,10 @@ class Agent:
                 )
             if is_wait:
                 state["consecutive_waits"] = 0 if page_changed else int(state.get("consecutive_waits", 0)) + 1
-                if state["consecutive_waits"] >= self._max_consecutive_waits():
+                if (
+                    state["consecutive_waits"] >= self._max_consecutive_waits()
+                    or state["wait_steps"] >= self._max_wait_steps()
+                ):
                     state["status"] = "blocked"
                     state["stop_reason"] = "wait_limit"
                 else:
@@ -371,8 +405,16 @@ class Agent:
 
     def run(self):
         while self.state["status"] not in {"done", "blocked"}:
-            yield self.command("tick")
-        if getattr(self, "verifiers", None) and self.state.get("verification") is None:
+            snap = self.command("tick")
+            if (
+                self.state["status"] in {"done", "blocked"}
+                and getattr(self, "verifiers", None) is not None
+                and self.state.get("verification") is None
+            ):
+                self.verify()
+                snap = self.snapshot()
+            yield snap
+        if getattr(self, "verifiers", None) is not None and self.state.get("verification") is None:
             self.verify()
 
     def close(self) -> None:
