@@ -813,12 +813,57 @@ def test_review_round1_regressions_secrets_precedence_symlinks_and_input_validat
                 )
                 assert resp.status_code == 400, f"Expected 400 for {bad_env_put}, got {resp.status_code}"
 
-            for bad_pb_put in ({"name": None}, {"goal_template": None}, {"save_profile": None}):
+            for bad_pb_put in (
+                {"name": None},
+                {"goal_template": None},
+                {"save_profile": None},
+                {"verifiers": None},
+                {"default_variables": None},
+            ):
                 resp = client.put(
                     f"{base_url}/api/playbooks/vm-02-create-project-and-chat",
                     headers=headers,
                     json=bad_pb_put,
                 )
                 assert resp.status_code == 400, f"Expected 400 for {bad_pb_put}, got {resp.status_code}"
+
+            # Verify verifiers and default_variables were NOT wiped by the rejected PUTs
+            pb_after = client.get(f"{base_url}/api/playbooks/vm-02-create-project-and-chat").json()["playbook"]
+            assert len(pb_after["verifiers"]) == 3
+            assert "STORY_PROMPT" in pb_after["default_variables"]
+
+            # R2 F6: Rendered goal empty/whitespace or exceeding max length fails fast with 400 on suite submit
+            empty_goal_suite = client.post(
+                f"{base_url}/api/suites/run",
+                headers=headers,
+                json={
+                    "playbook_ids": ["custom-freeform"],
+                    "variables": {"TARGET_URL": "http://127.0.0.1:30080/", "GOAL": "   "},
+                },
+            )
+            assert empty_goal_suite.status_code == 400
+
+            # Over-length rendered goal (> 4000 chars) via custom playbook + variables fails fast with 400
+            long_pb = client.post(
+                f"{base_url}/api/playbooks",
+                headers=headers,
+                json={
+                    "id": "long-goal-pb",
+                    "name": "Long Goal",
+                    "url_path": "/",
+                    "goal_template": "{{A}} {{B}} {{C}}",
+                },
+            )
+            assert long_pb.status_code == 201
+            overlong_suite = client.post(
+                f"{base_url}/api/suites/run",
+                headers=headers,
+                json={
+                    "environment_id": "video-maker-local-k3s",
+                    "playbook_ids": ["long-goal-pb"],
+                    "variables": {"A": "x" * 1800, "B": "y" * 1800, "C": "z" * 1000},
+                },
+            )
+            assert overlong_suite.status_code == 400
     finally:
         server.close_all()

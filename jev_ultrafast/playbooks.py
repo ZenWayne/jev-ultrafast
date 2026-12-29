@@ -22,6 +22,7 @@ from .environments import (
     EnvironmentNotFoundError,
     EnvironmentStore,
     SecretRedactor,
+    TemplateRenderError,
     render_goal_for_execution,
     render_verifiers,
     resolve_target_url,
@@ -484,6 +485,10 @@ class PlaybookStore:
             if row is None:
                 raise PlaybookNotFoundError(f"Playbook {valid_id!r} not found")
             current = self._row_to_playbook(row)
+            if verifiers is not ... and verifiers is None:
+                raise ValueError("verifiers must be a list of verifier rule objects")
+            if default_variables is not ... and not isinstance(default_variables, dict):
+                raise ValueError("default_variables must be a JSON object")
             fields = _validate_playbook_fields(
                 name=current["name"] if name is ... else name,
                 description=current["description"] if description is ... else description,
@@ -750,6 +755,12 @@ def prepare_playbook_execution(
         variables=merged_vars,
         secrets_map=sec,
     )
+    if not rendered_goal.display_goal.strip() or not rendered_goal.runtime_goal.strip():
+        raise TemplateRenderError("Rendered goal must be a non-empty string")
+    if len(rendered_goal.display_goal.strip()) > MAX_GOAL_TEMPLATE_LEN or len(
+        rendered_goal.runtime_goal.strip()
+    ) > MAX_GOAL_TEMPLATE_LEN:
+        raise TemplateRenderError(f"Rendered goal must be <= {MAX_GOAL_TEMPLATE_LEN} characters")
     all_secret_values = tuple(dict.fromkeys([*rendered_goal.secret_values, *(v for v in sec.values() if v)]))
 
     return PreparedPlaybookExecution(
