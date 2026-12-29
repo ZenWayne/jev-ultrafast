@@ -132,6 +132,56 @@ The same policy opened the requested Wikipedia article in **2.798 s** and passed
 
 A `DONE` choice still requires independent outcome verification. The DOM reader handles common HTML and ARIA controls, not the full accessible-name specification. Shadow roots, frames, canvas, uploads, pop-up tabs, nested scrolling, and arbitrary keyboard widgets remain outside this MVP. Owned tabs share the existing Chrome profile.
 
+## Intranet E2E Web Workbench & Local K3s Deployment
+
+In addition to the original loopback demo (`uv run jev`), this repository provides an authenticated intranet E2E test workbench (`uv run jev-server`) with a responsive Web UI for desktop and mobile/tablet browsers over LAN or Tailscale.
+
+### 1. Local / Intranet Startup
+
+```bash
+cp .env.example .env
+# Configure JEV_ADMIN_PASSWORD (or pass --auto-password) and model API keys in .env
+uv run jev-server --host 0.0.0.0 --port 8766
+```
+
+Open `http://<LAN-or-Tailscale-IP>:8766`, sign in with your server-side admin credentials, and use the **Command Composer** to:
+
+- Select a target environment (or enter any allowlisted intranet URL directly),
+- Reuse or save a persistent browser login state (`Profile`),
+- Apply a built-in **`video_maker` smoke playbook** (`vm-01` ~ `vm-04`) or enter any natural-language test instruction,
+- Run in **Run Auto** or **Step-by-Step** mode with live browser frames, `[1]`/`[2]` element overlays, operation/target probability bars, historical step playback, independent final-state verifier results, network 4xx/5xx diagnostics, and console/JS error logs.
+
+To run the full `video_maker` E2E smoke suite (`login -> create project & AI chat -> image generation & A2UI confirmation -> video generation & timeline preview`), select the target `video_maker` environment in the Command Composer and click **一键运行 video_maker 冒烟套件** (or `POST /api/suites/run`).
+
+### 2. Container Build & Local K3s Permanent Deployment
+
+Build the container image (includes Python 3.12, `uv`-locked dependencies, headless Chromium, and `fonts-noto-cjk` for Chinese UI rendering):
+
+```bash
+docker build -t jev-ultrafast:latest .
+# If running directly with Docker (without K3s), allocate /dev/shm for Chromium:
+# docker run --rm --shm-size=1g -p 8766:8766 --env-file .env -v jev-data:/data jev-ultrafast:latest
+```
+
+Deploy permanently to local K3s in the GC-protected `jev-qa` namespace (intranet/Tailscale `NodePort 30866` only — never exposed to the public internet):
+
+```bash
+# 1. Create namespace and runtime secret (never commit real keys to Git)
+kubectl create namespace jev-qa --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n jev-qa create secret generic jev-ultrafast-secrets \
+  --from-literal=JEV_ADMIN_USERNAME=admin \
+  --from-literal=JEV_ADMIN_PASSWORD='<strong-random-password>' \
+  --from-literal=JEV_SESSION_SECRET='<32+-byte-random-hex>' \
+  --from-literal=JEV_SECRETS_KEY='<32+-byte-random-hex>' \
+  --from-literal=TYPESAFE_API_KEY='<optional-typesafe-key>' \
+  --from-literal=TEXT_MODEL_API_KEY='<openrouter-or-openai-compat-key>'
+
+# 2. Apply PVC, ConfigMap, Deployment (/dev/shm memory emptyDir), and NodePort Service
+kubectl apply -f deploy/k8s/jev-ultrafast.yaml
+```
+
+Access the workbench over your LAN or Tailscale IP at `http://<node-ip>:30866`.
+
 ## Development
 
 ```bash

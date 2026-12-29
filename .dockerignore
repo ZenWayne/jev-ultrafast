@@ -1,0 +1,17 @@
+.git
+.venv
+.worktree
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
+artifacts
+data
+dist
+build
+test-results
+docs/demo.mp4
+docs/demo.gif

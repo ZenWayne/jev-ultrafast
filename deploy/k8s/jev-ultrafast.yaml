@@ -1,0 +1,156 @@
+# Local K3s permanent deployment manifest for Jev Ultrafast Intranet E2E Workbench.
+# Intranet / Tailscale NodePort only (30866) — never exposed to the public internet.
+#
+# Before applying this manifest, create the runtime secret in namespace `jev-qa`
+# (do NOT commit real plaintext keys or passwords into Git):
+#
+#   kubectl create namespace jev-qa --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl -n jev-qa create secret generic jev-ultrafast-secrets \
+#     --from-literal=JEV_ADMIN_USERNAME=admin \
+#     --from-literal=JEV_ADMIN_PASSWORD='<strong-random-password>' \
+#     --from-literal=JEV_SESSION_SECRET='<32+-byte-random-hex>' \
+#     --from-literal=JEV_SECRETS_KEY='<32+-byte-random-hex>' \
+#     --from-literal=TYPESAFE_API_KEY='<optional-typesafe-key>' \
+#     --from-literal=TEXT_MODEL_API_KEY='<openrouter-or-openai-compat-key>'
+#
+# Then apply this manifest:
+#   kubectl apply -f deploy/k8s/jev-ultrafast.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jev-qa
+  labels:
+    app.kubernetes.io/part-of: jev-ultrafast
+  annotations:
+    infra.video-maker.internal/gc-protect: "true"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jev-ultrafast-data
+  namespace: jev-qa
+  labels:
+    app.kubernetes.io/name: jev-ultrafast
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jev-ultrafast-config
+  namespace: jev-qa
+  labels:
+    app.kubernetes.io/name: jev-ultrafast
+data:
+  JEV_BIND_HOST: "0.0.0.0"
+  JEV_PORT: "8766"
+  JEV_BROWSER_MODE: "headless"
+  JEV_CHROME_PATH: "/usr/bin/chromium"
+  JEV_DB_PATH: "/data/jev_workbench.sqlite3"
+  JEV_PROFILES_DIR: "/data/profiles"
+  JEV_ARTIFACTS_DIR: "/data/artifacts"
+  JEV_SESSION_TTL_SEC: "86400"
+  JEV_COOKIE_SECURE: "false"
+  JEV_TRUST_PROXY: "false"
+  JEV_MAX_CONCURRENT_RUNS: "1"
+  JEV_TARGET_ALLOWLIST: "127.0.0.1,localhost,::1,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8,*.svc.cluster.local"
+  CHOICE_BACKEND: "auto"
+  CHOICE_FALLBACK_ON_ERROR: "true"
+  TYPESAFE_MODEL: "jev-latest"
+  TEXT_MODEL_BASE_URL: "https://openrouter.ai/api/v1"
+  TEXT_MODEL: "inception/mercury-2.5"
+  TEXT_MODEL_REASONING: "none"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jev-ultrafast
+  namespace: jev-qa
+  labels:
+    app.kubernetes.io/name: jev-ultrafast
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: jev-ultrafast
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: jev-ultrafast
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: jev-ultrafast
+          image: jev-ultrafast:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8766
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: jev-ultrafast-config
+            - secretRef:
+                name: jev-ultrafast-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: jev-ultrafast-data
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jev-ultrafast
+  namespace: jev-qa
+  labels:
+    app.kubernetes.io/name: jev-ultrafast
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: jev-ultrafast
+  ports:
+    - name: http
+      port: 8766
+      targetPort: http
+      nodePort: 30866
+      protocol: TCP

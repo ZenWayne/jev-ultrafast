@@ -104,32 +104,111 @@ class _RuntimeContext:
         self.redactor = redactor or SecretRedactor()
 
 
-def _summarize_elements(elements: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _extract_element_boxes(page: dict[str, Any] | None) -> dict[str, dict[str, float]]:
+    """Map 1-based element indices to normalized viewport percentage boxes from page.actions."""
+    if not isinstance(page, dict):
+        return {}
+    raw_w = page.get("w")
+    raw_h = page.get("h")
+    if (
+        type(raw_w) not in (int, float)
+        or type(raw_h) not in (int, float)
+        or not math.isfinite(raw_w)
+        or not math.isfinite(raw_h)
+        or raw_w <= 0
+        or raw_h <= 0
+    ):
+        return {}
+    actions = page.get("actions")
+    if not isinstance(actions, Sequence) or isinstance(actions, (str, bytes, bytearray)):
+        return {}
+
+    seen_nodes: dict[Any, str] = {}
+    boxes: dict[str, dict[str, float]] = {}
+    element_ops = {"click", "fill", "select", "upload"}
+    next_index = 1
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        if action.get("kind") not in element_ops:
+            continue
+        node = action.get("node")
+        if node is None:
+            node = action.get("id")
+        if node not in seen_nodes:
+            idx = str(next_index)
+            seen_nodes[node] = idx
+            next_index += 1
+        idx = seen_nodes[node]
+        if idx in boxes:
+            continue
+        rect = action.get("rect")
+        if not isinstance(rect, dict):
+            continue
+        rx, ry, rw, rh = rect.get("x"), rect.get("y"), rect.get("w"), rect.get("h")
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in (rx, ry, rw, rh)):
+            continue
+        if rw <= 0 or rh <= 0:
+            continue
+        boxes[idx] = {
+            "left_pct": round(100.0 * float(rx) / float(raw_w), 3),
+            "top_pct": round(100.0 * float(ry) / float(raw_h), 3),
+            "width_pct": round(100.0 * float(rw) / float(raw_w), 3),
+            "height_pct": round(100.0 * float(rh) / float(raw_h), 3),
+        }
+    return boxes
+
+
+def _summarize_elements(
+    elements: Sequence[dict[str, Any]] | None,
+    *,
+    page: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     if not elements:
         return []
+    boxes = _extract_element_boxes(page)
     result: list[dict[str, Any]] = []
-    for item in list(elements)[:60]:
+    for idx_pos, item in enumerate(list(elements)[:60], start=1):
         if not isinstance(item, dict):
             continue
-        result.append(
-            {
-                "id": item.get("id"),
-                "role": item.get("role") or item.get("kind"),
-                "label": str(item.get("label") or "")[:160],
-                "value": str(item.get("value") or "")[:120] if item.get("value") is not None else None,
-            }
+        raw_index = item.get("index")
+        raw_id = item.get("id")
+        index_str = str(raw_index) if raw_index is not None else (str(raw_id) if raw_id is not None else str(idx_pos))
+        ops = item.get("operations")
+        operations = (
+            [str(op) for op in ops if isinstance(op, str)]
+            if isinstance(ops, Sequence) and not isinstance(ops, (str, bytes, bytearray))
+            else []
         )
+        entry: dict[str, Any] = {
+            "id": raw_id if raw_id is not None else index_str,
+            "index": index_str,
+            "role": item.get("role") or item.get("kind"),
+            "label": str(item.get("label") or "")[:160],
+            "value": str(item.get("value") or "")[:120] if item.get("value") is not None else None,
+        }
+        if operations:
+            entry["operations"] = operations
+        box = item.get("box") if isinstance(item.get("box"), dict) else boxes.get(index_str)
+        if box is not None:
+            entry["box"] = box
+        result.append(entry)
     return result
 
 
 def _summarize_decision(decision: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(decision, dict):
         return None
+    confidence = decision.get("confidence")
+    target_confidence = decision.get("target_confidence")
+    if confidence is None and target_confidence is not None:
+        confidence = target_confidence
     return {
         "operation": decision.get("operation"),
         "target": decision.get("target"),
         "choice": decision.get("choice"),
-        "confidence": decision.get("confidence"),
+        "confidence": confidence,
+        "target_confidence": target_confidence if target_confidence is not None else confidence,
         "latency_ms": decision.get("latency_ms", 0),
         "backend": decision.get("backend"),
         "probabilities": decision.get("probabilities"),
@@ -155,10 +234,10 @@ def _collect_telemetry(agent: Any) -> dict[str, Any] | None:
     return {
         "counts": snap.get("counts") or {},
         "recent_errors": {
-            "console": [e for e in (snap.get("console_events") or []) if e.get("level") == "error"][-10:],
-            "exceptions": list(snap.get("exceptions") or [])[-10:],
-            "network_failures": list(snap.get("network_failures") or [])[-10:],
-            "websocket_errors": list(snap.get("websocket_errors") or [])[-10:],
+            "console": [e for e in (snap.get("console_events") or []) if e.get("level") == "error"][-50:],
+            "exceptions": list(snap.get("exceptions") or [])[-50:],
+            "network_failures": list(snap.get("network_failures") or [])[-50:],
+            "websocket_errors": list(snap.get("websocket_errors") or [])[-50:],
         },
     }
 
@@ -517,7 +596,7 @@ class RunManager:
             snap = agent.snapshot()
             initial_page = snap.get("page") or {}
             initial_frame = self._save_frame(run_id, 0, initial_page.get("screenshot"))
-            initial_elements = redactor.redact_obj(_summarize_elements(snap.get("elements")))
+            initial_elements = redactor.redact_obj(_summarize_elements(snap.get("elements"), page=initial_page))
             initial_telemetry = redactor.redact_obj(_collect_telemetry(agent))
             with ctrl.cond:
                 ctrl.latest_elements = initial_elements
@@ -561,7 +640,9 @@ class RunManager:
                     raise exc
 
                 decision_summary = redactor.redact_obj(_summarize_decision(pred_snap.get("decision")))
-                elements_summary = redactor.redact_obj(_summarize_elements(pred_snap.get("elements")))
+                elements_summary = redactor.redact_obj(
+                    _summarize_elements(pred_snap.get("elements"), page=pred_snap.get("page"))
+                )
                 with ctrl.cond:
                     ctrl.latest_elements = elements_summary
                     ctrl.pending_decision = decision_summary
@@ -626,7 +707,7 @@ class RunManager:
                 page_after = act_snap.get("page") or {}
                 step_counter += 1
                 frame_name = self._save_frame(run_id, step_counter, page_after.get("screenshot"))
-                elements_after = redactor.redact_obj(_summarize_elements(act_snap.get("elements")))
+                elements_after = redactor.redact_obj(_summarize_elements(act_snap.get("elements"), page=page_after))
                 telemetry_after = redactor.redact_obj(_collect_telemetry(agent))
                 elapsed_ms = int(act_snap.get("elapsed_ms") or round((time.perf_counter() - started_mono) * 1000))
 
